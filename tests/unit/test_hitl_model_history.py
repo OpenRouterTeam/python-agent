@@ -109,7 +109,11 @@ async def test_in_memory_hitl_resume_sends_hook_output_not_raw_output() -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(json.loads(request.content))
-        event = {"type": "response.completed", "sequence_number": 1, "response": first if len(requests) == 1 else second}
+        event = {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": first if len(requests) == 1 else second,
+        }
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n".encode()
         )
@@ -119,7 +123,9 @@ async def test_in_memory_hitl_resume_sends_hook_output_not_raw_output() -> None:
     accessor = MemoryStateAccessor()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http_client:
         client = OpenRouter(api_key="test", server_url="http://127.0.0.1:9", async_client=http_client)
-        await call_model(client, {"model": "test/model", "input": "go", "tools": [review], "state": accessor}).get_response()
+        await call_model(
+            client, {"model": "test/model", "input": "go", "tools": [review], "state": accessor}
+        ).get_response()
         assert accessor.stored is not None and accessor.stored.status == "awaiting_hitl"
         assert any(isinstance(item, OutputFunctionCallItem) for item in accessor.stored.messages)
 

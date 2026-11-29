@@ -2,7 +2,15 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from ._utils import dump, is_content_array, json_dumps, json_loads_maybe, maybe_await, schema_to_json_schema, validate_schema
+from ._utils import (
+    dump,
+    is_content_array,
+    json_dumps,
+    json_loads_maybe,
+    maybe_await,
+    schema_to_json_schema,
+    validate_schema,
+)
 from .tool_context import ToolContextStore, build_tool_execute_context
 from .tool_types import (
     ParsedToolCall,
