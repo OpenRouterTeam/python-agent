@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from ._utils import is_content_array, json_dumps, json_loads_maybe, maybe_await, schema_to_json_schema, validate_schema
+from ._utils import dump, is_content_array, json_dumps, json_loads_maybe, maybe_await, schema_to_json_schema, validate_schema
 from .tool_context import ToolContextStore, build_tool_execute_context
 from .tool_types import (
     ParsedToolCall,
@@ -203,15 +203,17 @@ async def apply_on_response_received_hooks(
     if not tools:
         return input_items
     items = input_items if isinstance(input_items, list) else [input_items]
+    # Items echoed back from a live turn are SDK pydantic models, not dicts.
+    as_mappings = [item if isinstance(item, Mapping) else dump(item) for item in items]
     call_names: Dict[str, str] = {}
-    for item in items:
-        if isinstance(item, Mapping) and item.get("type") == "function_call":
-            call_names[str(item.get("callId") or item.get("call_id") or item.get("id"))] = str(item.get("name", ""))
+    for entry in as_mappings:
+        if isinstance(entry, Mapping) and entry.get("type") == "function_call":
+            call_names[str(entry.get("callId") or entry.get("call_id") or entry.get("id"))] = str(entry.get("name", ""))
     rewritten: List[Any] = []
     changed = False
-    for item in items:
+    for original, item in zip(items, as_mappings, strict=True):
         if not (isinstance(item, Mapping) and item.get("type") == "function_call_output"):
-            rewritten.append(item)
+            rewritten.append(original)
             continue
         call_id = str(item.get("callId") or item.get("call_id") or "")
         name = call_names.get(call_id)
@@ -224,7 +226,7 @@ async def apply_on_response_received_hooks(
             None,
         )
         if tool is None:
-            rewritten.append(item)
+            rewritten.append(original)
             continue
         hook = get_tool_function(tool).get("on_response_received")
         ctx = build_tool_execute_context(tool, turn_context, context_store, shared_context_schema)
@@ -233,7 +235,7 @@ async def apply_on_response_received_hooks(
         if not hook:
             try:
                 validate_schema(get_tool_function(tool).get("output_schema"), raw)
-                rewritten.append(item)
+                rewritten.append(original)
                 continue
             except Exception as exc:
                 new_item["output"] = json_dumps({"error": str(exc), "originalOutput": raw})
