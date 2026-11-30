@@ -42,6 +42,7 @@ async def test_invalid_shared_context_write_does_not_reach_the_next_tool() -> No
     first = await execute_tool(writer, ParsedToolCall("1", "writer", {}), {}, None, store, Capability)
     await execute_tool(reader, ParsedToolCall("2", "reader", {}), {}, None, store, Capability)
 
+    assert first is not None
     assert isinstance(first["error"], ValidationError)
     assert seen["capability"] is None
     assert store.get_snapshot() == {}
@@ -61,6 +62,7 @@ async def test_invalid_local_context_write_does_not_reach_the_next_call() -> Non
     first = await execute_tool(gated, ParsedToolCall("1", "gated", {"value": "admin"}), {}, None, store)
     await execute_tool(gated, ParsedToolCall("2", "gated", {"value": "read"}), {}, None, store)
 
+    assert first is not None
     assert isinstance(first["error"], ValidationError)
     assert seen == [None, None]
     assert store.get_tool_context("gated") == {"capability": "read"}
