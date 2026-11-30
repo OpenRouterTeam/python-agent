@@ -8,7 +8,8 @@ Supports:
   without being awaited; the manager drains/times it out
 - Per-hook mutation piping (driven by `HOOK_BEHAVIOR`)
 - Short-circuit on block/reject fields (non-empty string or `True`)
-- Cooperative cancellation via `context.cancel_event`
+- Cooperative cancellation via `context.cancel_event`; for hooks with a
+  block field, stopping before every handler ran reports `blocked=True`
 """
 
 from __future__ import annotations
@@ -69,6 +70,12 @@ async def execute_handler_chain(
 
     for index, entry in enumerate(entries):
         if context.cancel_event.is_set():
+            # A hook that can block (PreToolUse, UserPromptSubmit) fails
+            # closed: the handlers left unrun may include the guard that
+            # would have blocked, so an aborted chain must not read as an
+            # approval.
+            if behavior and behavior.block_field:
+                blocked = True
             break
 
         gate = _evaluate_entry_gate(entry, current_payload, index, options)
