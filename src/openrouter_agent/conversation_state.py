@@ -205,6 +205,12 @@ def _parse_tool_arguments(tool: Tool, arguments: Any) -> Tuple[bool, Any]:
     return True, parsed
 
 
+def parsed_tool_input(tool: Tool, arguments: Any) -> Any:
+    """Arguments as `execute` sees them (schema defaults and coercions applied),
+    or the raw arguments when they do not validate."""
+    return _parse_tool_arguments(tool, arguments)[1]
+
+
 async def tool_requires_approval(
     tool_call: ParsedToolCall,
     tools: Sequence[Tool],
