@@ -164,6 +164,9 @@ class HooksManager:
         while self._pending_async:
             snapshot = list(self._pending_async)
             await asyncio.gather(*snapshot, return_exceptions=True)
+            # Awaiting already-finished tasks does not yield to the loop, so
+            # their scheduled cleanup callbacks cannot run; drop them here.
+            self._pending_async.difference_update(snapshot)
 
     def abort_inflight(self) -> None:
         """Signal cancellation to every in-flight `emit()`. Does not remove
