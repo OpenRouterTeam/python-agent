@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, Mapping, Sequence
 
 from ._utils import maybe_await
+from .conversation_state import parsed_tool_input
 from .tool_types import ParsedToolCall, Tool, get_tool_function, is_client_tool
 
 NEXT_TURN_KEYS = ("input", "model", "models", "temperature", "max_output_tokens", "top_p", "top_k", "instructions")
@@ -24,8 +25,11 @@ async def execute_next_turn_params_functions(
         if not matching:
             continue
         fns = get_tool_function(matching).get("next_turn_params") or {}
+        if not fns:
+            continue
+        arguments = parsed_tool_input(matching, call.arguments)
         for key, fn in fns.items():
-            computed[key] = await maybe_await(fn(call.arguments, context))
+            computed[key] = await maybe_await(fn(arguments, context))
             context[key] = computed[key]
     return computed
 
