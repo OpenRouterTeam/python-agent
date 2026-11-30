@@ -15,6 +15,7 @@ from .conversation_state import (
     create_rejected_result,
     create_unsent_result,
     generate_conversation_id,
+    parsed_tool_input,
     partition_tool_calls,
     unsent_results_to_api_format,
     update_state,
@@ -661,9 +662,8 @@ class ModelResult:
                 results.append(create_rejected_result(call.id, call.name, str(outcome["result"]["error"])))
             else:
                 effective_call = outcome["call"]
-                results.append(
-                    create_unsent_result(effective_call.id, effective_call.name, outcome["result"].get("result"))
-                )
+                _, model_output = await self._model_output_value(effective_call, tool, outcome["result"].get("result"))
+                results.append(create_unsent_result(effective_call.id, effective_call.name, model_output))
         return results
 
     async def _record_preliminary(self, call_id: str, value: Any) -> None:
@@ -677,23 +677,28 @@ class ModelResult:
             }
         )
 
+    async def _model_output_value(self, call: ParsedToolCall, tool: Tool, value: Any) -> Tuple[bool, Any]:
+        """Apply `to_model_output` to a successful result. Returns
+        `(is_content, value)`: a content array to send as-is, or a value to
+        JSON-encode."""
+        converter = get_tool_function(tool).get("to_model_output")
+        if not converter:
+            return False, value
+        converted = await maybe_await(converter({"output": value, "input": parsed_tool_input(tool, call.arguments)}))
+        if isinstance(converted, Mapping) and converted.get("type") == "content":
+            return True, converted.get("value", [])
+        if isinstance(converted, Mapping) and converted.get("type") == "json":
+            return False, converted.get("value")
+        return False, value
+
     async def _tool_result_to_output(
         self, call: ParsedToolCall, tool: Tool, result: Mapping[str, Any]
     ) -> Dict[str, Any]:
         if result.get("error") is not None:
             output: Any = json_dumps({"error": str(result["error"])})
         else:
-            converter = get_tool_function(tool).get("to_model_output")
-            if converter:
-                converted = await maybe_await(converter({"output": result.get("result"), "input": call.arguments}))
-                if isinstance(converted, Mapping) and converted.get("type") == "content":
-                    output = converted.get("value", [])
-                elif isinstance(converted, Mapping) and converted.get("type") == "json":
-                    output = json_dumps(converted.get("value"))
-                else:
-                    output = json_dumps(result.get("result"))
-            else:
-                output = json_dumps(result.get("result"))
+            is_content, value = await self._model_output_value(call, tool, result.get("result"))
+            output = value if is_content else json_dumps(value)
         return {"type": "function_call_output", "id": f"output_{call.id}", "callId": call.id, "output": output}
 
     def _rejected_output(self, call_id: str, reason: str) -> Dict[str, Any]:
@@ -932,6 +937,7 @@ class ModelResult:
 
                 outputs: List[Any] = unsent_results_to_api_format(hook_resolved_unsent) if hook_resolved_unsent else []
                 paused: List[ParsedToolCall] = []
+                # Calls whose tool body ran without error; only these may drive next_turn_params.
                 executed_calls: List[ParsedToolCall] = []
                 for call in executable_calls:
                     tool = self._find_tool(call.name, tools)
@@ -987,7 +993,8 @@ class ModelResult:
                     )
                     output = await self._tool_result_to_output(effective_call, tool, result)
                     outputs.append(output)
-                    executed_calls.append(effective_call)
+                    if result.get("error") is None:
+                        executed_calls.append(effective_call)
                     self._tool_outputs.append(output)
                     await self._append_event({"type": "tool.call_output", "output": output, "timestamp": _now_ms()})
                     step.tool_results.append(result)
