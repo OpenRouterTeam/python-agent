@@ -937,6 +937,7 @@ class ModelResult:
 
                 outputs: List[Any] = unsent_results_to_api_format(hook_resolved_unsent) if hook_resolved_unsent else []
                 paused: List[ParsedToolCall] = []
+                # Calls whose tool body ran without error; only these may drive next_turn_params.
                 executed_calls: List[ParsedToolCall] = []
                 for call in executable_calls:
                     tool = self._find_tool(call.name, tools)
@@ -992,7 +993,8 @@ class ModelResult:
                     )
                     output = await self._tool_result_to_output(effective_call, tool, result)
                     outputs.append(output)
-                    executed_calls.append(effective_call)
+                    if result.get("error") is None:
+                        executed_calls.append(effective_call)
                     self._tool_outputs.append(output)
                     await self._append_event({"type": "tool.call_output", "output": output, "timestamp": _now_ms()})
                     step.tool_results.append(result)
