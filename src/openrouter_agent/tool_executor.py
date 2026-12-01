@@ -237,22 +237,32 @@ async def apply_on_response_received_hooks(
             rewritten.append(original)
             continue
         hook = get_tool_function(tool).get("on_response_received")
+        output_schema = get_tool_function(tool).get("output_schema")
         ctx = build_tool_execute_context(tool, turn_context, context_store, shared_context_schema)
         new_item = dict(item)
         raw = json_loads_maybe(new_item.get("output"))
         if not hook:
-            try:
-                validate_schema(get_tool_function(tool).get("output_schema"), raw)
+            if output_schema is None:
                 rewritten.append(original)
                 continue
+            try:
+                validated = validate_schema(output_schema, raw)
+                serialized = validated if is_content_array(validated) else json_dumps(validated)
             except Exception as exc:
                 new_item["output"] = json_dumps({"error": str(exc), "originalOutput": raw})
                 changed = True
                 rewritten.append(new_item)
                 continue
+            if serialized == new_item.get("output"):
+                rewritten.append(original)
+            else:
+                new_item["output"] = serialized
+                changed = True
+                rewritten.append(new_item)
+            continue
         try:
             transformed = await maybe_await(hook(raw, ctx))
-            transformed = validate_schema(get_tool_function(tool).get("output_schema"), transformed)
+            transformed = validate_schema(output_schema, transformed)
             new_item["output"] = transformed if is_content_array(transformed) else json_dumps(transformed)
         except Exception as exc:
             new_item["output"] = json_dumps({"error": str(exc), "originalOutput": raw})
