@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncIterable, Iterable, Mapping
 from typing import Any, Callable, Dict, List
 
+from jsonschema import validators as jsonschema_validators
 from pydantic import BaseModel, TypeAdapter
 
 
@@ -127,16 +128,26 @@ def schema_to_json_schema(schema: Any) -> Dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
+def _validate_json_schema(schema: Dict[str, Any], value: Any) -> Any:
+    cleaned = sanitize_json_schema(schema)
+    validator_cls = jsonschema_validators.validator_for(cleaned)
+    validator_cls.check_schema(cleaned)
+    validator_cls(cleaned).validate(value)
+    return value
+
+
 def validate_schema(schema: Any, value: Any) -> Any:
     if schema is None:
         return value
+    if isinstance(schema, dict):
+        return _validate_json_schema(schema, value)
     if isinstance(schema, type) and issubclass(schema, BaseModel):
         return schema.model_validate(value)
     if hasattr(schema, "validate_python"):
         return schema.validate_python(value)
     if hasattr(schema, "model_validate"):
         return schema.model_validate(value)
-    if callable(schema) and not isinstance(schema, dict):
+    if callable(schema):
         return schema(value)
     return value
 

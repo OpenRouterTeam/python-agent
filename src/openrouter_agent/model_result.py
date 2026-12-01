@@ -171,6 +171,33 @@ def _replace_user_message_prompt(item: Any, mutated_prompt: str) -> Any:
     return item
 
 
+def _is_specific_forced_tool_choice(tool_choice: Any) -> bool:
+    """Return True when `tool_choice` pins a specific tool (e.g. a named function).
+
+    String modes (`"auto"`, `"none"`, `"required"`) and `allowed_tools` allowlists
+    constrain tool usage without forcing the same tool on every follow-up turn.
+    """
+    if tool_choice is None or isinstance(tool_choice, str):
+        return False
+    choice_type = get_field(tool_choice, "type")
+    if choice_type == "allowed_tools":
+        return False
+    if isinstance(choice_type, str) and choice_type:
+        return True
+    name = get_field(tool_choice, "name")
+    if isinstance(name, str) and name:
+        return True
+    return get_field(tool_choice, "function") is not None
+
+
+def _clear_forced_tool_choice(request: Mapping[str, Any]) -> Dict[str, Any]:
+    cleaned = dict(request)
+    for key in ("tool_choice", "toolChoice"):
+        if key in cleaned and _is_specific_forced_tool_choice(cleaned[key]):
+            cleaned.pop(key, None)
+    return cleaned
+
+
 class ModelResult:
     def __init__(self, options: Mapping[str, Any]) -> None:
         assert_unique_client_tool_names(options.get("tools"))
@@ -893,7 +920,9 @@ class ModelResult:
                 )
                 if self.options.get("on_turn_end"):
                     await maybe_await(self.options["on_turn_end"]({"number_of_turns": turn_number}, response))
-                calls = extract_tool_calls_from_response(response)
+                calls = (
+                    extract_tool_calls_from_response(response) if get_field(response, "status") == "completed" else []
+                )
                 self._tool_calls.extend(calls)
                 final_response = response
                 await self._save_response_to_state(response)
@@ -1109,9 +1138,17 @@ class ModelResult:
                 self._all_tool_rounds += 1
                 force_resume_count = 0
                 next_params = await execute_next_turn_params_functions(executed_calls, tools, current_request)
+                preserve_tool_choice = False
                 if next_params:
+                    if "tool_choice" in next_params or "toolChoice" in next_params:
+                        current_request = {
+                            k: v for k, v in current_request.items() if k not in {"tool_choice", "toolChoice"}
+                        }
+                        preserve_tool_choice = True
                     current_request = apply_next_turn_params_to_request(current_request, next_params)
-                current_request = self._build_followup_request(current_request, response, outputs)
+                current_request = self._build_followup_request(
+                    current_request, response, outputs, preserve_tool_choice=preserve_tool_choice
+                )
             else:
                 raise RuntimeError("call_model exceeded the 20-turn safety limit")
 
@@ -1229,13 +1266,19 @@ class ModelResult:
         await self.get_response()
 
     def _build_followup_request(
-        self, request: Mapping[str, Any], response: Any, outputs: Sequence[Any]
+        self,
+        request: Mapping[str, Any],
+        response: Any,
+        outputs: Sequence[Any],
+        *,
+        preserve_tool_choice: bool = False,
     ) -> Dict[str, Any]:
         output_items = get_field(response, "output", []) or []
         if not isinstance(output_items, list):
             output_items = [output_items]
+        base_request = dict(request) if preserve_tool_choice else _clear_forced_tool_choice(request)
         return {
-            **dict(request),
+            **base_request,
             "input": [*normalize_input_to_array(request.get("input")), *output_items, *outputs],
             "stream": True,
         }
