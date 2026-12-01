@@ -1,5 +1,16 @@
 # openrouter-agent-sdk Changelog
 
+## 0.8.3 — tool execution, schema, and lifecycle-hook hardening
+
+Downstream-only fixes on top of the 0.8.0 port; no new upstream work.
+
+- **Security:** gate tool execution on `completed` response status and clear specific forced `tool_choice` after the first turn (`#46`).
+- **Security:** enforce `PreToolUse` (and `PermissionRequest`/`PostToolUse`/`PostToolUseFailure`) on schema-parsed tool arguments with mutation re-validation, and run `UserPromptSubmit` on typed SDK messages and structured content arrays (`#47`).
+- **Security:** fail closed when a blocking hook chain (`PreToolUse`, `UserPromptSubmit`) is cancelled or timed out (`#43`).
+- **Security:** enforce JSON Schema dict validation for tool `input_schema`/`output_schema` and forward validated HITL tool outputs (`#45`), and validate tool context against its schema before storing it (`#44`).
+- **Security:** refuse tool batches and approval resumes containing duplicate call IDs (`#38`), and refuse responses whose streamed tool calls differ from the completed response (`#39`).
+- **Security:** pass schema-parsed input to `to_model_output` and `next_turn_params`, send the JSON value returned by `to_model_output` (including for unsent results), run `next_turn_params` only after successful tool execution, run `on_response_received` when resumed history holds typed SDK models, and keep only the final generator yield when `event_schema` is a dict (`#36`, `#37`, `#40`, `#41`, `#42`).
+
 ## 0.8.2 — stop-condition approval fix
 
 Downstream-only fix on top of the 0.8.0 port; no new upstream work.
