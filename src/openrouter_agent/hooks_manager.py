@@ -90,6 +90,7 @@ class HooksManager:
         *,
         tool_name: Optional[str] = None,
         session_id: Optional[str] = None,
+        normalize_payload: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> EmitResult:
         """Validate the payload (and each handler's result) against the
         registered schemas, invoke matching handlers, and return results.
@@ -134,6 +135,7 @@ class HooksManager:
                 tool_name=tool_name,
                 result_schema=result_schema,
                 on_async_timeout=lambda _name: cancel_event.set(),
+                normalize_payload=normalize_payload,
             )
 
             has_detached_work = len(result.pending) > 0
