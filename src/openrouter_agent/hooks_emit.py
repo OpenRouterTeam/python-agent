@@ -52,6 +52,7 @@ async def execute_handler_chain(
     tool_name: Optional[str] = None,
     result_schema: Optional[Type[BaseModel]] = None,
     on_async_timeout: Optional[Callable[[str], None]] = None,
+    normalize_payload: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> EmitResult:
     options = _ChainOptions(
         hook_name=hook_name,
@@ -100,7 +101,7 @@ async def execute_handler_chain(
             if behavior and behavior.mutations:
                 applied = _apply_mutations(current_payload, result, behavior.mutations)
                 if applied is not current_payload:
-                    current_payload = applied
+                    current_payload = normalize_payload(applied) if normalize_payload is not None else applied
                     mutated = True
 
             if behavior and behavior.block_field and _is_block_triggered(result, behavior.block_field):
