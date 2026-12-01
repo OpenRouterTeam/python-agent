@@ -73,16 +73,20 @@ class LiveContext(MappingABC):
         return self._getter() == other
 
 
-def extract_tool_context(tool: Mapping[str, Any], context_map: Mapping[str, Any]) -> Dict[str, Any]:
-    fn = tool.get("function", {})
-    schema = fn.get("context_schema")
-    raw = context_map.get(fn.get("name"), {})
-    if raw is None:
-        raw = {}
-    validated = validate_schema(schema, raw)
+def _parse_context(schema: Any, value: Mapping[str, Any]) -> Dict[str, Any]:
+    if schema is None:
+        return dict(value)
+    validated = validate_schema(schema, dict(value))
     if hasattr(validated, "model_dump"):
         return validated.model_dump()
-    return dict(validated or {})
+    if isinstance(validated, MappingABC):
+        return dict(validated)
+    return dict(value)
+
+
+def extract_tool_context(store: ToolContextStore, key: str, schema: Any) -> Dict[str, Any]:
+    """Validate the stored context for ``key`` against ``schema`` and return the parsed values."""
+    return _parse_context(schema, _filter_schema_keys(schema, store.get_tool_context(key)))
 
 
 async def resolve_context(context: Any, turn_context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -105,6 +109,16 @@ def build_tool_execute_context(
     base = dict(turn_context or {})
     if store is None:
         store = ToolContextStore({})
+    context_schema = fn.get("context_schema")
+    if context_schema is not None:
+        extract_tool_context(store, name, context_schema)
+    if shared_context_schema is not None:
+        extract_tool_context(store, SHARED_CONTEXT_KEY, shared_context_schema)
+
+    def write(key: str, schema: Any, partial: Mapping[str, Any]) -> None:
+        merged = store.get_tool_context(key)
+        merged.update(_filter_schema_keys(schema, partial))
+        store.set_tool_context(key, _parse_context(schema, merged))
 
     def local() -> Dict[str, Any]:
         return store.get_tool_context(name)
@@ -113,12 +127,10 @@ def build_tool_execute_context(
         return store.get_tool_context(SHARED_CONTEXT_KEY)
 
     def set_context(partial: Mapping[str, Any]) -> None:
-        filtered = _filter_schema_keys(fn.get("context_schema"), partial)
-        store.merge_tool_context(name, filtered)
+        write(name, context_schema, partial)
 
     def set_shared_context(partial: Mapping[str, Any]) -> None:
-        filtered = _filter_schema_keys(shared_context_schema, partial)
-        store.merge_tool_context(SHARED_CONTEXT_KEY, filtered)
+        write(SHARED_CONTEXT_KEY, shared_context_schema, partial)
 
     base.update(
         {
