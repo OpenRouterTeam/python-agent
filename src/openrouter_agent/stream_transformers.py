@@ -38,8 +38,32 @@ def extract_responses_message_from_response(response: Any) -> Any:
     raise ValueError("Response does not contain a message output item")
 
 
+def _is_response_completed(response: Any) -> bool:
+    """Only a `completed` response carries tool calls the model actually made.
+
+    An `incomplete` response (e.g. stopped at `max_output_tokens`) holds an
+    unfinished batch -- the last call's arguments are a fragment, and running
+    the complete prefix would leave the model a result set with a silent hole
+    -- so none of its calls are extracted. `failed`/`in_progress`/... likewise.
+    """
+    return get_field(response, "status") == "completed"
+
+
+def response_has_tool_calls(response: Any) -> bool:
+    if not _is_response_completed(response):
+        return False
+    return any(get_field(item, "type") == "function_call" for item in _output_items(response))
+
+
 def extract_tool_calls_from_response(response: Any) -> List[ParsedToolCall]:
+    """Extract parsed tool calls from a completed response.
+
+    Any response whose status is not `"completed"` yields no tool calls (see
+    `_is_response_completed`).
+    """
     calls: List[ParsedToolCall] = []
+    if not _is_response_completed(response):
+        return calls
     for item in _output_items(response):
         if get_field(item, "type") != "function_call":
             continue

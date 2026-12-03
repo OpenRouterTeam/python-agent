@@ -104,6 +104,22 @@ def _extract_model_call_usage(usage: Any) -> Optional[Dict[str, Any]]:
     return result
 
 
+def _describe_non_record(value: Any) -> str:
+    """Name a value's runtime type using upstream's JS vocabulary
+    (`null`, `array`, `string`, `number`, `boolean`, `object`)."""
+    if value is None:
+        return "null"
+    if isinstance(value, (list, tuple)):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "object"
+
+
 def _tool_input_for_hooks(tool: Tool, arguments: Any) -> Dict[str, Any]:
     parsed = parsed_tool_input(tool, arguments)
     if isinstance(parsed, Mapping):
@@ -171,31 +187,51 @@ def _replace_user_message_prompt(item: Any, mutated_prompt: str) -> Any:
     return item
 
 
-def _is_specific_forced_tool_choice(tool_choice: Any) -> bool:
-    """Return True when `tool_choice` pins a specific tool (e.g. a named function).
+def _request_tool_choice(request: Mapping[str, Any]) -> Any:
+    if "tool_choice" in request:
+        return request["tool_choice"]
+    return request.get("toolChoice")
 
-    String modes (`"auto"`, `"none"`, `"required"`) and `allowed_tools` allowlists
-    constrain tool usage without forcing the same tool on every follow-up turn.
+
+def _is_forced_tool_choice(tool_choice: Any) -> bool:
+    """Whether a caller-configured tool choice requires this turn to call a tool.
+
+    `"required"`, a specific-tool choice (`{"type": "function", "name": ...}`,
+    `{"type": "web_search_preview"}`, ...), and `allowed_tools` with
+    `mode: "required"` force a call; `"auto"`, `"none"`, `allowed_tools` with
+    `mode: "auto"`, and an absent choice do not.
     """
     if tool_choice is None or isinstance(tool_choice, str):
-        return False
-    choice_type = get_field(tool_choice, "type")
-    if choice_type == "allowed_tools":
-        return False
-    if isinstance(choice_type, str) and choice_type:
-        return True
-    name = get_field(tool_choice, "name")
-    if isinstance(name, str) and name:
-        return True
-    return get_field(tool_choice, "function") is not None
+        return tool_choice == "required"
+    if get_field(tool_choice, "type") == "allowed_tools":
+        return get_field(tool_choice, "mode") == "required"
+    return True
 
 
-def _clear_forced_tool_choice(request: Mapping[str, Any]) -> Dict[str, Any]:
-    cleaned = dict(request)
-    for key in ("tool_choice", "toolChoice"):
-        if key in cleaned and _is_specific_forced_tool_choice(cleaned[key]):
-            cleaned.pop(key, None)
-    return cleaned
+def _relax_forced_tool_choice(tool_choice: Any) -> Any:
+    """Relax a tool choice that *forces* a tool call for follow-up turns after a
+    tool round has executed (upstream DEV-785).
+
+    - `"required"` -> `"auto"`
+    - a specific-tool choice -> `"auto"`
+    - `allowed_tools` with `mode: "required"` -> the same set with `mode: "auto"`
+      (the constraint on *which* tools may be used still applies)
+    - unforced choices pass through unchanged.
+    """
+    if tool_choice is None or isinstance(tool_choice, str):
+        return "auto" if tool_choice == "required" else tool_choice
+    if get_field(tool_choice, "type") == "allowed_tools":
+        return (
+            _update_field(tool_choice, "mode", "auto") if get_field(tool_choice, "mode") == "required" else tool_choice
+        )
+    return "auto"
+
+
+def _forced_tool_choice_key(tool_choice: Any) -> Optional[str]:
+    """Stable identity for a forced choice; None means tools are not forced."""
+    if not _is_forced_tool_choice(tool_choice):
+        return None
+    return json.dumps(dump(tool_choice), sort_keys=True, separators=(",", ":"), default=str)
 
 
 class ModelResult:
@@ -219,6 +255,12 @@ class ModelResult:
         self._session_start_emitted = False
         self._session_end_emitted = False
         self._all_tool_rounds = 0
+        # Forced caller tool choice policy (upstream DEV-785 / #114): a forced
+        # choice is one-shot -- once a response dispatched under it called a
+        # tool, follow-up turns get the relaxed form until the configured
+        # choice changes (e.g. via next_turn_params).
+        self._configured_tool_choice: Any = None
+        self._consumed_forced_tool_choice_key: Optional[str] = None
         self._session_usage: Dict[str, Any] = {
             "model_calls": 0,
             "input_tokens": 0,
@@ -328,6 +370,10 @@ class ModelResult:
         loaded = await maybe_await(accessor.load())
         self._resuming_from_client_tools = bool(loaded is not None and loaded.status == "awaiting_client_tools")
         self._state = loaded or create_initial_state()
+        # A completed conversation starts a new logical run that may force its
+        # first tool call again; a paused one keeps its consumed forced choice.
+        if loaded is not None and loaded.status != "complete":
+            self._consumed_forced_tool_choice_key = loaded.consumed_forced_tool_choice_key
         if not self._resuming_from_client_tools:
             self._state = update_state(self._state, {"status": "in_progress"})
             await maybe_await(accessor.save(self._state))
@@ -336,7 +382,13 @@ class ModelResult:
         accessor = self.options.get("state")
         if accessor is None or self._state is None:
             return
-        self._state = update_state(self._state, updates)
+        if updates.get("status") == "complete":
+            # Terminal exit: a later conversational turn may force again.
+            self._consumed_forced_tool_choice_key = None
+        self._state = update_state(
+            self._state,
+            {**updates, "consumed_forced_tool_choice_key": self._consumed_forced_tool_choice_key},
+        )
         await maybe_await(accessor.save(self._state))
 
     def _response_output_items(self, response: Any) -> List[Any]:
@@ -382,14 +434,38 @@ class ModelResult:
         await self._save_state(pending_tool_calls=list(unresolved_calls), status="awaiting_client_tools")
 
     def _validate_final_response(self, response: Any, allow_empty_output: bool = False) -> None:
+        """Validate the final response has required fields.
+
+        The message prefixes (`Invalid final response: missing required
+        fields`, `Invalid final response: empty or invalid output`) are
+        load-bearing -- callers match on them. Detail naming the actual defect
+        is appended after them; never reword the prefixes. This is a pure
+        array-length check, so a `function_call`-only output passes.
+        """
         response_id = get_field(response, "id")
         output = get_field(response, "output")
-        if not response_id or output is None:
-            raise ValueError("Invalid final response: missing required fields")
+        # Mirrors upstream's JS truthiness check: a falsy scalar output counts as
+        # missing, while an empty list/dict is present (and handled below).
+        output_missing = output is None or (not isinstance(output, (list, Mapping)) and not output)
+        if not response_id or output_missing:
+            missing: List[str] = []
+            if not response_id:
+                missing.append("id")
+            if output_missing:
+                missing.append("output")
+            raise ValueError(f"Invalid final response: missing required fields: {', '.join(missing)}")
         if not isinstance(output, list) or len(output) == 0:
             if allow_empty_output:
                 return
-            raise ValueError("Invalid final response: empty or invalid output")
+            if isinstance(output, list):
+                detail = (
+                    f'output array is empty (length 0) for response "{response_id}". '
+                    "The model returned no output items. This can happen when the provider returns an "
+                    "empty final turn; see the strict_final_response/allow_final_response options"
+                )
+            else:
+                detail = f'output is not an array (got {_describe_non_record(output)}) for response "{response_id}"'
+            raise ValueError(f"Invalid final response: empty or invalid output \u2014 {detail}")
 
     # -- hooks -----------------------------------------------------------
 
@@ -421,25 +497,37 @@ class ModelResult:
         self._session_end_emitted = True
         payload: Dict[str, Any] = {"reason": reason}
         if self._session_usage["model_calls"] > 0:
-            total_usage = {
-                "model_calls": self._session_usage["model_calls"],
-                "input_tokens": self._session_usage["input_tokens"],
-                "output_tokens": self._session_usage["output_tokens"],
-                "total_tokens": self._session_usage["total_tokens"],
-                "cached_tokens": self._session_usage["cached_tokens"],
-                "reasoning_tokens": self._session_usage["reasoning_tokens"],
-            }
-            if self._session_usage["has_cost"]:
-                total_usage["cost"] = self._session_usage["cost"]
-            payload["total_usage"] = total_usage
+            payload["total_usage"] = self._snapshot_session_usage()
         try:
             await self._hooks.emit("SessionEnd", payload, session_id=self._session_id)
         except Exception as error:  # noqa: BLE001 - teardown must never mask the real error
             warnings.warn(f"[SessionEnd] error during session teardown: {error}", stacklevel=2)
 
+    def _snapshot_session_usage(self) -> Dict[str, Any]:
+        """Materialize the running session aggregate as a fresh
+        `SessionUsageTotals` dict. `cost` is present only when at least one
+        response reported it (a summed `0` from cost-less responses would read
+        as "free" rather than "unknown").
+
+        Single source of truth for both `SessionEnd.total_usage` and the
+        public `get_usage()` accessor, so the two cannot drift.
+        """
+        totals: Dict[str, Any] = {
+            "model_calls": self._session_usage["model_calls"],
+            "input_tokens": self._session_usage["input_tokens"],
+            "output_tokens": self._session_usage["output_tokens"],
+            "total_tokens": self._session_usage["total_tokens"],
+            "cached_tokens": self._session_usage["cached_tokens"],
+            "reasoning_tokens": self._session_usage["reasoning_tokens"],
+        }
+        if self._session_usage["has_cost"]:
+            totals["cost"] = self._session_usage["cost"]
+        return totals
+
     async def _emit_post_model_call(self, response: Any, started_at: float, turn_type: str, turn_number: int) -> None:
-        if not self._hooks:
-            return
+        # Accumulation runs unconditionally -- before the hooks short-circuit --
+        # because `get_usage()` surfaces these totals to callers who configured
+        # no hooks at all. Only the hook emit is gated on a HooksManager.
         usage = _extract_model_call_usage(get_field(response, "usage"))
         self._session_usage["model_calls"] += 1
         if usage:
@@ -451,6 +539,8 @@ class ModelResult:
             if usage.get("cost") is not None:
                 self._session_usage["cost"] += usage["cost"]
                 self._session_usage["has_cost"] = True
+        if not self._hooks:
+            return
         payload = {
             "session_id": self._session_id,
             "response_id": get_field(response, "id", ""),
@@ -876,14 +966,21 @@ class ModelResult:
             elif fresh_input:
                 request["input"] = fresh_input
 
-            current_request = request
+            self._configured_tool_choice = _request_tool_choice(request)
+            # A forced choice consumed before a pause stays relaxed on the
+            # resumed run's first request (persisted in state).
+            current_request = (
+                self._apply_tool_choice_policy(request)
+                if self._consumed_forced_tool_choice_key is not None
+                else request
+            )
             is_resume_turn = self._resuming_from_client_tools
             if (
                 self._state is not None
                 and self._state.pending_tool_calls
                 and (self.options.get("approve_tool_calls") or self.options.get("reject_tool_calls"))
             ):
-                current_request = await self._build_resume_request(request)
+                current_request = await self._build_resume_request(current_request)
                 is_resume_turn = True
 
             final_response = None
@@ -920,9 +1017,9 @@ class ModelResult:
                 )
                 if self.options.get("on_turn_end"):
                     await maybe_await(self.options["on_turn_end"]({"number_of_turns": turn_number}, response))
-                calls = (
-                    extract_tool_calls_from_response(response) if get_field(response, "status") == "completed" else []
-                )
+                calls = extract_tool_calls_from_response(response)
+                if calls:
+                    self._commit_tool_choice_dispatch(current_request)
                 self._tool_calls.extend(calls)
                 final_response = response
                 await self._save_response_to_state(response)
@@ -963,6 +1060,15 @@ class ModelResult:
                     allow_final_response = self.options.get("allow_final_response")
                     final_response_enabled = allow_final_response is not False
                     resolvable_pending = [c for c in calls if self._call_is_auto_resolvable(c, tools)]
+                    if not final_response_enabled and turn_number == 0 and resolvable_pending:
+                        # Upstream runs the approval check on the first response
+                        # even when stop_when is already met: an approval-gated
+                        # call still pauses, but with allow_final_response=False
+                        # its auto-executable siblings must NOT run -- they are
+                        # recorded as skipped so the resume turn stays well-formed.
+                        if await self._pause_for_approval_skipping_siblings(calls, tools, current_request):
+                            self._final_response = final_response
+                            return final_response
                     if final_response_enabled and resolvable_pending:
                         self._assert_unique_call_ids(calls, tools)
                         turn_context = {"number_of_turns": turn_number + 1, "turn_request": current_request}
@@ -1138,17 +1244,14 @@ class ModelResult:
                 self._all_tool_rounds += 1
                 force_resume_count = 0
                 next_params = await execute_next_turn_params_functions(executed_calls, tools, current_request)
-                preserve_tool_choice = False
                 if next_params:
                     if "tool_choice" in next_params or "toolChoice" in next_params:
-                        current_request = {
-                            k: v for k, v in current_request.items() if k not in {"tool_choice", "toolChoice"}
-                        }
-                        preserve_tool_choice = True
+                        # A tool-computed tool_choice becomes the new caller-level
+                        # policy, not a one-turn override (upstream #114).
+                        camel_choice = next_params.pop("toolChoice", None)
+                        self._configured_tool_choice = next_params.pop("tool_choice", camel_choice)
                     current_request = apply_next_turn_params_to_request(current_request, next_params)
-                current_request = self._build_followup_request(
-                    current_request, response, outputs, preserve_tool_choice=preserve_tool_choice
-                )
+                current_request = self._build_followup_request(current_request, response, outputs)
             else:
                 raise RuntimeError("call_model exceeded the 20-turn safety limit")
 
@@ -1185,6 +1288,38 @@ class ModelResult:
             async with self._condition:
                 self._run_done = True
                 self._condition.notify_all()
+
+    async def _pause_for_approval_skipping_siblings(
+        self, calls: Sequence[ParsedToolCall], tools: Sequence[Tool], current_request: Mapping[str, Any]
+    ) -> bool:
+        """Pause at the approval gate without executing any call.
+
+        Returns True when the turn paused as `awaiting_approval`; False when no
+        call needs approval (the caller then ends the run as a stop_when exit).
+        """
+        self._assert_unique_call_ids(calls, tools)
+        turn_context = {"number_of_turns": 1, "turn_request": current_request}
+        requires_approval, executable_calls, gate_results = await self._resolve_approval_gate(
+            calls, tools, turn_context
+        )
+        if not requires_approval:
+            return False
+        if self.options.get("state") is None:
+            names = ", ".join(call.name for call in requires_approval)
+            raise ValueError(f"Tool(s) require approval but no state accessor is configured: {names}")
+        resolved_ids = {result.call_id for result in gate_results}
+        skipped = [
+            create_rejected_result(call.id, call.name, "Tool execution skipped: stop condition met")
+            for call in executable_calls
+            if call.id not in resolved_ids
+        ]
+        unsent = [*skipped, *gate_results]
+        await self._save_state(
+            pending_tool_calls=list(requires_approval),
+            unsent_tool_results=unsent or None,
+            status="awaiting_approval",
+        )
+        return True
 
     def _call_is_auto_resolvable(self, call: ParsedToolCall, tools: Sequence[Tool]) -> bool:
         tool = self._find_tool(call.name, tools)
@@ -1270,18 +1405,49 @@ class ModelResult:
         request: Mapping[str, Any],
         response: Any,
         outputs: Sequence[Any],
-        *,
-        preserve_tool_choice: bool = False,
     ) -> Dict[str, Any]:
         output_items = get_field(response, "output", []) or []
         if not isinstance(output_items, list):
             output_items = [output_items]
-        base_request = dict(request) if preserve_tool_choice else _clear_forced_tool_choice(request)
+        base_request = self._apply_tool_choice_policy(request)
         return {
             **base_request,
             "input": [*normalize_input_to_array(request.get("input")), *output_items, *outputs],
             "stream": True,
         }
+
+    def _effective_tool_choice(self) -> Any:
+        configured = self._configured_tool_choice
+        key = _forced_tool_choice_key(configured)
+        if key is not None and key == self._consumed_forced_tool_choice_key:
+            return _relax_forced_tool_choice(configured)
+        return configured
+
+    def _commit_tool_choice_dispatch(self, dispatched_request: Mapping[str, Any]) -> None:
+        """A response that called a tool was materialized: if it was dispatched
+        under the caller's (policy-derived) choice, a forced choice is now
+        consumed and an unforced one clears the consumed key. Engine overrides
+        (`"none"` on the final turn / retry) never commit caller state."""
+        dispatched = _request_tool_choice(dispatched_request)
+        if json.dumps(dump(dispatched), sort_keys=True, default=str) != json.dumps(
+            dump(self._effective_tool_choice()), sort_keys=True, default=str
+        ):
+            return
+        self._consumed_forced_tool_choice_key = _forced_tool_choice_key(self._configured_tool_choice)
+
+    def _apply_tool_choice_policy(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Derive the caller-configured tool choice for a follow-up turn.
+
+        A forced choice that was already consumed this run is relaxed (see
+        `_relax_forced_tool_choice`); a different forced value re-arms. Engine
+        overrides (`"none"` for the final turn / empty-final retry) are applied
+        after this and still win.
+        """
+        updated = {k: v for k, v in request.items() if k not in {"tool_choice", "toolChoice"}}
+        effective = self._effective_tool_choice()
+        if effective is not None:
+            updated["tool_choice"] = effective
+        return updated
 
     def _build_final_request(
         self, request: Mapping[str, Any], response: Any, outputs: Sequence[Any], allow_final_response: Any
@@ -1505,6 +1671,40 @@ class ModelResult:
     async def get_state(self) -> Any:
         await self.get_response()
         return self._state
+
+    async def get_usage(self) -> Dict[str, Any]:
+        """Aggregate token/cost usage across **every** model call this run made.
+
+        Covers the initial request, each tool-round follow-up, the empty-final
+        retry, the `allow_final_response` final turn, and approval-resume
+        requests. Same `SessionUsageTotals` shape (and the same numbers) as the
+        `SessionEnd` hook's `total_usage`: `model_calls`, `input_tokens`,
+        `output_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens`,
+        plus `cost` only when the server reported cost for at least one call.
+
+        `get_response()` returns only the **final** round's response, so in a
+        multi-round tool loop the earlier generations' tokens are otherwise
+        unreachable without a hook. This gates on run completion like
+        `get_response()`. On a run that paused (approval / HITL / client tools)
+        or failed, it returns the totals accrued so far -- `model_calls: 0`
+        with zeroed tokens when no model call completed.
+
+        Unlike `get_response()`, this never raises for a failed run: cost
+        accounting usually runs in a `finally`/`except` where a second raise
+        would mask the original error. Await `get_response()` to observe the
+        failure itself.
+        """
+        try:
+            await self._ensure_task()
+        except asyncio.CancelledError:
+            # Only swallow the run task's own cancellation; cancellation of the
+            # caller must still propagate.
+            if self._run_task is None or not self._run_task.cancelled():
+                raise
+            warnings.warn("[get_usage] run was cancelled; reporting totals accrued so far", stacklevel=2)
+        except Exception as error:  # noqa: BLE001 - "never raises" contract, see docstring
+            warnings.warn(f"[get_usage] run failed; reporting totals accrued so far: {error}", stacklevel=2)
+        return self._snapshot_session_usage()
 
     def cancel(self) -> None:
         if self._run_task is not None:

@@ -6,11 +6,24 @@ from ._utils import maybe_await
 from .conversation_state import parsed_tool_input
 from .tool_types import ParsedToolCall, Tool, get_tool_function, is_client_tool
 
-NEXT_TURN_KEYS = ("input", "model", "models", "temperature", "max_output_tokens", "top_p", "top_k", "instructions")
+NEXT_TURN_KEYS = (
+    "input",
+    "tool_choice",
+    "model",
+    "models",
+    "temperature",
+    "max_output_tokens",
+    "top_p",
+    "top_k",
+    "instructions",
+)
 
 
 def build_next_turn_params_context(request: Mapping[str, Any]) -> Dict[str, Any]:
-    return {key: request.get(key) for key in NEXT_TURN_KEYS if key in request}
+    context = {key: request.get(key) for key in NEXT_TURN_KEYS if key in request}
+    if "tool_choice" not in context and "toolChoice" in request:
+        context["tool_choice"] = request.get("toolChoice")
+    return context
 
 
 async def execute_next_turn_params_functions(
