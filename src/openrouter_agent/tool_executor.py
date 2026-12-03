@@ -59,6 +59,8 @@ def convert_tools_to_api_format(tools: Sequence[Tool]) -> List[Dict[str, Any]]:
         }
         if fn.get("description") is not None:
             api["description"] = fn["description"]
+        # Mirrors upstream: always present, `None` (null) leaves the provider default.
+        api["strict"] = fn.get("strict")
         converted.append(api)
     return converted
 

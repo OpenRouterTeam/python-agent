@@ -1,5 +1,23 @@
 # openrouter-agent-sdk Changelog
 
+## Unreleased: partial sync toward `@openrouter/agent` 1.x
+
+This brings in part of the upstream 0.9 to 1.3 work. The package is still a 0.8.x port; the larger 1.x features (unified/async tools, doom-loop detection, tool sets, cancellation and timeouts, MCP) are not ported yet.
+
+- **New `ModelResult.get_usage()`.** Returns token and cost totals summed over every model call in a run: the initial request, each tool round, the final-response turn, the empty-final retry, and approval resumes. The fields are `model_calls`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_tokens` and `reasoning_tokens`, plus `cost` when the server reports it. It works without hooks and matches `SessionEnd.total_usage`. It never raises for a failed or cancelled run; it warns and returns what was accrued.
+- **New `strict=` option on `tool(...)`.** Forwards provider strict-schema adherence onto the wire tool definition. Tools that don't set it now send `strict: null`, which leaves the provider default.
+- **Behavior change: forced `tool_choice` is now relaxed instead of dropped.** This applies to `"required"`, a specific tool, and `allowed_tools` with `mode: "required"`. Once a response made under the forced choice calls a tool, follow-up turns send `"auto"`, or the same `allowed_tools` set with `mode: "auto"`.
+  - Previously a specific-tool choice was removed from follow-up requests and `"required"` was kept on every turn. `"required"` could loop the model through tool calls until the step budget ran out.
+  - The relaxed state survives approval, HITL and client-tool pauses through a new optional `ConversationState.consumed_forced_tool_choice_key` field, which round-trips through `serialize_conversation_state`. It resets when the conversation completes, so a new turn may force again.
+- **`next_turn_params` can now set `tool_choice`.** A tool-computed `tool_choice` becomes the configured choice for the rest of the run, for example to widen an `allowed_tools` set without changing `tools` and losing the prompt-cache prefix. The next-turn context now includes the current `tool_choice`.
+- **Fix: `from_chat_messages` now emits a `function_call` item for each assistant `tool_calls` entry.** Arguments are forwarded as-is, and `tool_calls` and `toolCalls` are both accepted. Before this, a replayed tool-calling chat history lost its calls and left the tool outputs orphaned.
+- **Fix: approval pause with a met `stop_when` no longer runs sibling tools.** When `allow_final_response=False` and a `stop_when` condition is already met on the first response, a call that needs approval pauses as `awaiting_approval` without running its auto-approved siblings. Those siblings are recorded as skipped (`"Tool execution skipped: stop condition met"`) so the resume request stays well-formed.
+- **`extract_tool_calls_from_response` only returns calls from `completed` responses.** It returns nothing for any other status, for example a response cut off at `max_output_tokens`. A new `response_has_tool_calls` helper follows the same rule.
+- **Clearer final-response errors.** "Invalid final response" errors now name the actual defect: which required fields are missing, an empty output array (with the response id), or a non-array output type. The existing message prefixes are unchanged.
+- **Compatibility notes:**
+  - On an approval-resumed run, `get_usage()` drives the run to completion like every other getter. Upstream's version reports without advancing further tool rounds.
+  - Known gap: `stop_when` conditions are evaluated against every model response rather than against executed tool rounds, so `step_count_is(n)` stops one round earlier than upstream.
+
 ## 0.8.3 — tool execution, schema, and lifecycle-hook hardening
 
 Downstream-only fixes on top of the 0.8.0 port; no new upstream work.

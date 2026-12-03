@@ -59,6 +59,11 @@ class ConversationState:
     #: Optional so legacy (pre-version-field) states remain constructible;
     #: absence is treated as version 1 by `deserialize_conversation_state`.
     version: Optional[int] = None
+    #: Canonical key of the forced `tool_choice` most recently consumed by the
+    #: active logical run. Persisted across approval, HITL, and client-tool
+    #: pauses so an unchanged forced choice stays relaxed after resume while a
+    #: different forced value re-arms. Cleared when the run completes.
+    consumed_forced_tool_choice_key: Optional[str] = None
 
 
 @dataclass(frozen=True)

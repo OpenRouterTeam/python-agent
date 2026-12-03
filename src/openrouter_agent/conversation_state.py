@@ -168,6 +168,8 @@ def deserialize_conversation_state(raw_json: str) -> ConversationState:
     if parsed.get("unsent_tool_results") is not None:
         unsent_tool_results = [UnsentToolResult(**item) for item in parsed["unsent_tool_results"]]
 
+    consumed_key = parsed.get("consumed_forced_tool_choice_key")
+
     partial_response = None
     if parsed.get("partial_response") is not None:
         partial_response = PartialResponse(**parsed["partial_response"])
@@ -184,6 +186,7 @@ def deserialize_conversation_state(raw_json: str) -> ConversationState:
         partial_response=partial_response,
         interrupted_by=parsed.get("interrupted_by"),
         version=CONVERSATION_STATE_VERSION,
+        consumed_forced_tool_choice_key=consumed_key if isinstance(consumed_key, str) else None,
     )
 
 

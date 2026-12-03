@@ -19,6 +19,7 @@ def tool(
     on_tool_called: Any = None,
     on_response_received: Any = None,
     to_model_output: Any = None,
+    strict: Optional[bool] = None,
 ) -> Dict[str, Any]:
     if name == SHARED_CONTEXT_KEY:
         raise ValueError('Tool name "shared" is reserved for shared context. Choose a different name.')
@@ -37,6 +38,12 @@ def tool(
         fn["require_approval"] = require_approval
     if to_model_output is not None:
         fn["to_model_output"] = to_model_output
+    if strict is not None:
+        # Provider strict-schema adherence for this tool's generated arguments
+        # (OpenAI structured-outputs style). Forwarded onto the wire tool
+        # definition unchanged; omit to leave the provider default. Strict mode
+        # requires every declared property to be listed in `required`.
+        fn["strict"] = strict
     if on_tool_called is not None:
         if output_schema is None:
             raise ValueError(f'HITL tool "{name}" must declare an output_schema.')
