@@ -191,10 +191,27 @@ def _is_specific_forced_tool_choice(tool_choice: Any) -> bool:
 
 
 def _clear_forced_tool_choice(request: Mapping[str, Any]) -> Dict[str, Any]:
+    """Spend a forced `tool_choice` once it has produced a tool call.
+
+    A specific tool is dropped (back to the provider default), `"required"`
+    becomes `"auto"`, and an `allowed_tools` allowlist with `mode: "required"`
+    keeps its tools with `mode: "auto"`.
+    """
     cleaned = dict(request)
     for key in ("tool_choice", "toolChoice"):
-        if key in cleaned and _is_specific_forced_tool_choice(cleaned[key]):
+        if key not in cleaned:
+            continue
+        choice = cleaned[key]
+        if _is_specific_forced_tool_choice(choice):
             cleaned.pop(key, None)
+        elif choice == "required":
+            cleaned[key] = "auto"
+        elif get_field(choice, "type") == "allowed_tools" and get_field(choice, "mode") == "required":
+            relaxed = (
+                choice.model_dump(by_alias=True, exclude_none=True) if hasattr(choice, "model_dump") else dict(choice)
+            )
+            relaxed["mode"] = "auto"
+            cleaned[key] = relaxed
     return cleaned
 
 
@@ -878,6 +895,8 @@ class ModelResult:
 
             current_request = request
             is_resume_turn = self._resuming_from_client_tools
+            if is_resume_turn:
+                current_request = _clear_forced_tool_choice(current_request)
             if (
                 self._state is not None
                 and self._state.pending_tool_calls
@@ -1246,7 +1265,7 @@ class ModelResult:
             unsent_tool_results=None,
             status="in_progress",
         )
-        return {**dict(request), "input": updated_messages, "stream": True}
+        return {**_clear_forced_tool_choice(request), "input": updated_messages, "stream": True}
 
     async def _iter_events_live(self) -> AsyncIterator[Any]:
         self._ensure_task()
