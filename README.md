@@ -88,7 +88,11 @@ async for event in result.get_tool_stream():
 
 async for call in result.get_tool_calls_stream():
     print(call.name, call.arguments)
+
+usage = await result.get_usage()
 ```
+
+`get_response()` returns the **final** round's response only, so its `usage` covers one generation. `get_usage()` returns the totals summed over every model call in the run (same shape as the `SessionEnd` hook's `total_usage`), works without hooks, and never raises: a failed or paused run reports what was spent so far. `cost` is present only when the API reported it.
 
 ## Tool Variants
 
@@ -103,7 +107,9 @@ search = tool(
 )
 ```
 
-Generator tools yield progress events and a final output. Python async generators cannot return a final value, so the final yield is treated as the output and earlier yields are preliminary events.
+Pass `strict=True` (or `False`) to any `tool(...)` to forward provider-enforced strict argument adherence onto the wire definition; leaving it unset keeps the provider default.
+
+Generator tools yield progress events and a final output. Python async generators cannot return a final value, so the final yield is treated as the output and earlier yields are preliminary events. Preliminary events are broadcast live (`tool.preliminary_result`) and are not retained: the final `tool.result` event and the tool result carry no `preliminary_results` history.
 
 ```python
 analysis = tool(
@@ -120,6 +126,8 @@ Manual tools are advertised to the model but not auto-executed.
 ```python
 confirm = tool(name="confirm_action", input_schema=ConfirmInput, execute=False)
 ```
+
+A manual tool may supply its own JSON Schema for the wire with `wire_input_schema={...}`; it is sent (sanitized of `~`-prefixed keys) in place of the schema generated from `input_schema`, which still validates the call.
 
 HITL tools use `on_tool_called`; returning a value auto-resolves, returning `None` pauses with pending tool calls in state.
 
@@ -143,6 +151,10 @@ web = server_tool({"type": "web_search_2025_08_26", "max_results": 5})
 ## Approval, Context, and State
 
 Use `require_approval` on a tool or `require_approval` on the request to pause sensitive calls before execution. Approval resume requires a state accessor with async `load()` and `save()` methods.
+
+Resume a paused run by calling `call_model` again on the same state with `approve_tool_calls` and/or `reject_tool_calls`. Repeated IDs are de-duplicated, and an ID in both lists raises before anything runs. Only a decision releases an approval gate: resuming an `awaiting_approval` conversation without decisions (or with decisions for only some pending calls) leaves it paused and sends no request, and `get_response()`, `get_text()`, `get_tool_calls()` and every stream getter raise an error naming the pause and the pending call IDs. `requires_approval()`, `get_pending_tool_calls()` and `get_state()` keep working. An `awaiting_hitl` conversation also resumes by passing a `function_call_output` for a paused call in `input`.
+
+Pass `active_tools=[...names]` to send (and allow execution of) only a subset of `tools` on a call; server tools are always kept, and a list that filters out every tool omits the `tools` key entirely.
 
 Manual tools (`execute=False`, no `on_tool_called`) pause the loop with status `"awaiting_client_tools"` when the model calls them, instead of silently dropping the call. Read the unresolved calls via `get_pending_tool_calls()` / `get_state()`, execute them yourself, and continue by calling `call_model` again with `function_call_output` items in `input`.
 
@@ -193,7 +205,7 @@ When a stop condition fires while the model is still emitting tool calls, `call_
 
 ## Format Compatibility
 
-Use `from_claude_messages` / `to_claude_message` for Anthropic-style messages and `from_chat_messages` / `to_chat_message` for OpenAI Chat-style messages. Content that cannot be represented directly is carried as `unsupported_content` instead of being silently discarded.
+Use `from_claude_messages` / `to_claude_message` for Anthropic-style messages and `from_chat_messages` / `to_chat_message` for OpenAI Chat-style messages. `from_chat_messages` turns assistant `tool_calls` into `function_call` items (arguments forwarded as-is), so converted Chat history with tool calls can be passed straight to `call_model`. Content that cannot be represented directly is carried as `unsupported_content` instead of being silently discarded.
 
 ## Development
 

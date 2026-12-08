@@ -28,6 +28,7 @@ from .conversation_state import (
     generate_conversation_id,
     parsed_tool_input,
     partition_tool_calls,
+    tool_requires_approval,
     unsent_results_to_api_format,
     update_state,
 )
@@ -77,6 +78,9 @@ _MAX_TURNS = 20
 #: cannot spin the loop forever.
 _MAX_FORCE_RESUME_OVERRIDES = 3
 
+#: Cap on pending call IDs listed in the paused-conversation error message.
+_MAX_PENDING_IDS_IN_ERROR = 10
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -112,15 +116,25 @@ def _tool_input_for_hooks(tool: Tool, arguments: Any) -> Dict[str, Any]:
 
 
 def _revalidate_mutated_arguments(tool: Tool, mutated: Any) -> Any:
-    if isinstance(mutated, str):
-        return mutated
+    """Keep a PreToolUse `mutated_input` raw, as upstream does.
+
+    The mutation replaces the call's wire arguments; `input_schema` parses them
+    exactly once, at execution (and in a parsed copy for approval predicates
+    and hook payloads). Storing the parsed value instead would apply schema
+    transforms twice -- once here and again when the tool executes.
+    """
+    if isinstance(mutated, Mapping):
+        return dict(mutated)
+    return mutated
+
+
+def _arguments_validate(tool: Tool, arguments: Any) -> bool:
+    """Whether `arguments` parse through the tool's `input_schema` to an object."""
     try:
-        validated = validate_schema(get_tool_function(tool).get("input_schema"), mutated)
+        validated = validate_schema(get_tool_function(tool).get("input_schema"), arguments)
     except Exception:
-        return mutated
-    if isinstance(validated, BaseModel):
-        return validated.model_dump(by_alias=True)
-    return validated
+        return False
+    return isinstance(validated, (Mapping, BaseModel))
 
 
 def _is_text_content_part(part: Any) -> bool:
@@ -246,6 +260,21 @@ class ModelResult:
             "cost": 0.0,
             "has_cost": False,
         }
+        # De-duplicate decisions so a call ID listed twice cannot execute an
+        # approval-gated tool twice, and refuse contradictory input outright:
+        # an ID that is both approved and rejected has no safe interpretation.
+        approved_ids = list(dict.fromkeys(self.options.get("approve_tool_calls") or []))
+        rejected_ids = list(dict.fromkeys(self.options.get("reject_tool_calls") or []))
+        conflicting = [call_id for call_id in approved_ids if call_id in set(rejected_ids)]
+        if conflicting:
+            raise ValueError(
+                f"Tool call IDs cannot be both approved and rejected: {', '.join(conflicting)}. "
+                "Pass each pending call ID in exactly one of approve_tool_calls or reject_tool_calls."
+            )
+        if self.options.get("approve_tool_calls") is not None:
+            self.options["approve_tool_calls"] = approved_ids
+        if self.options.get("reject_tool_calls") is not None:
+            self.options["reject_tool_calls"] = rejected_ids
         if (self.options.get("approve_tool_calls") or self.options.get("reject_tool_calls")) and not self.options.get(
             "state"
         ):
@@ -345,9 +374,77 @@ class ModelResult:
         loaded = await maybe_await(accessor.load())
         self._resuming_from_client_tools = bool(loaded is not None and loaded.status == "awaiting_client_tools")
         self._state = loaded or create_initial_state()
-        if not self._resuming_from_client_tools:
-            self._state = update_state(self._state, {"status": "in_progress"})
-            await maybe_await(accessor.save(self._state))
+
+    async def _mark_state_in_progress(self) -> None:
+        """Flip a loaded state to `in_progress` before the first request.
+        Client-tool resumes keep their pause durable until a response lands."""
+        accessor = self.options.get("state")
+        if accessor is None or self._state is None or self._resuming_from_client_tools:
+            return
+        self._state = update_state(self._state, {"status": "in_progress"})
+        await maybe_await(accessor.save(self._state))
+
+    def _stays_paused_without_decisions(self, resolved_input: Any) -> bool:
+        """Whether a state loaded as `awaiting_approval` / `awaiting_hitl` stays
+        paused when the caller supplied no approve/reject decisions.
+
+        - No pending calls: nothing is owed a decision; continue normally.
+        - `awaiting_approval`: always paused. Only a recorded decision releases
+          an approval gate; a caller-supplied `function_call_output` does not.
+        - `awaiting_hitl`: paused unless `input` carries a `function_call_output`
+          for a pending call (the documented HITL resume path).
+        """
+        state = self._state
+        if state is None or state.status not in {"awaiting_approval", "awaiting_hitl"}:
+            return False
+        pending_ids = {call.id for call in state.pending_tool_calls or []}
+        if not pending_ids:
+            return False
+        if state.status != "awaiting_hitl":
+            return True
+        if not isinstance(resolved_input, list):
+            return True
+        return not any(
+            get_field(item, "type") == "function_call_output"
+            and (get_field(item, "callId") or get_field(item, "call_id")) in pending_ids
+            for item in resolved_input
+        )
+
+    def _paused_error(self) -> Optional[Exception]:
+        """Describe the pause when the conversation waits on the caller
+        (`awaiting_approval` / `awaiting_hitl`), or None when it is not paused."""
+        state = self._state
+        status = state.status if state is not None else None
+        if status not in {"awaiting_approval", "awaiting_hitl"}:
+            return None
+        pending_ids = [call.id for call in (state.pending_tool_calls if state is not None else None) or []]
+        shown = ", ".join(pending_ids[:_MAX_PENDING_IDS_IN_ERROR])
+        hidden = len(pending_ids) - _MAX_PENDING_IDS_IN_ERROR
+        id_list = f"{shown}, ... ({hidden} more)" if hidden > 0 else shown
+        if status == "awaiting_approval":
+            what = "awaiting approval"
+            how_to_resume = "Resume with approve_tool_calls and/or reject_tool_calls for the pending calls."
+        else:
+            what = "awaiting HITL input"
+            how_to_resume = (
+                "Resume by passing a function_call_output for a pending call ID in input, "
+                "or with approve_tool_calls / reject_tool_calls (approving re-runs on_tool_called)."
+            )
+        raw_input = self.options["request"].get("input") if isinstance(self.options.get("request"), Mapping) else None
+        input_supplied = callable(raw_input) or bool(raw_input)
+        return RuntimeError(
+            f"Conversation is {what} (status '{status}'); no response is available. "
+            f"Pending tool call IDs: {id_list}. {how_to_resume} "
+            "Use requires_approval() or get_pending_tool_calls() to inspect a paused conversation."
+            + (
+                " The input supplied with this call was not sent to the model and was not saved to state."
+                if input_supplied
+                else ""
+            )
+        )
+
+    def _response_unavailable_error(self, fallback: str = "Response not available") -> Exception:
+        return self._paused_error() or RuntimeError(fallback)
 
     async def _save_state(self, **updates: Any) -> None:
         accessor = self.options.get("state")
@@ -438,25 +535,34 @@ class ModelResult:
         self._session_end_emitted = True
         payload: Dict[str, Any] = {"reason": reason}
         if self._session_usage["model_calls"] > 0:
-            total_usage = {
-                "model_calls": self._session_usage["model_calls"],
-                "input_tokens": self._session_usage["input_tokens"],
-                "output_tokens": self._session_usage["output_tokens"],
-                "total_tokens": self._session_usage["total_tokens"],
-                "cached_tokens": self._session_usage["cached_tokens"],
-                "reasoning_tokens": self._session_usage["reasoning_tokens"],
-            }
-            if self._session_usage["has_cost"]:
-                total_usage["cost"] = self._session_usage["cost"]
-            payload["total_usage"] = total_usage
+            payload["total_usage"] = self._snapshot_session_usage()
         try:
             await self._hooks.emit("SessionEnd", payload, session_id=self._session_id)
         except Exception as error:  # noqa: BLE001 - teardown must never mask the real error
             warnings.warn(f"[SessionEnd] error during session teardown: {error}", stacklevel=2)
 
+    def _snapshot_session_usage(self) -> Dict[str, Any]:
+        """The running session aggregate as a fresh `SessionUsageTotals` dict.
+
+        Single source for both `SessionEnd.total_usage` and `get_usage()`, so
+        the two cannot drift. `cost` is present only when at least one response
+        reported it (a summed `0` would read as "free" rather than "unknown").
+        """
+        totals: Dict[str, Any] = {
+            "model_calls": self._session_usage["model_calls"],
+            "input_tokens": self._session_usage["input_tokens"],
+            "output_tokens": self._session_usage["output_tokens"],
+            "total_tokens": self._session_usage["total_tokens"],
+            "cached_tokens": self._session_usage["cached_tokens"],
+            "reasoning_tokens": self._session_usage["reasoning_tokens"],
+        }
+        if self._session_usage["has_cost"]:
+            totals["cost"] = self._session_usage["cost"]
+        return totals
+
     async def _emit_post_model_call(self, response: Any, started_at: float, turn_type: str, turn_number: int) -> None:
-        if not self._hooks:
-            return
+        # Accumulation runs unconditionally -- before the hooks short-circuit --
+        # because `get_usage()` reports these totals to callers with no hooks.
         usage = _extract_model_call_usage(get_field(response, "usage"))
         self._session_usage["model_calls"] += 1
         if usage:
@@ -468,6 +574,8 @@ class ModelResult:
             if usage.get("cost") is not None:
                 self._session_usage["cost"] += usage["cost"]
                 self._session_usage["has_cost"] = True
+        if not self._hooks:
+            return
         payload = {
             "session_id": self._session_id,
             "response_id": get_field(response, "id", ""),
@@ -773,6 +881,33 @@ class ModelResult:
         ]
         return pending, executable, resolved_results
 
+    async def _emit_prepared_failure(self, tool: Tool, call: ParsedToolCall, reason: str) -> None:
+        """PostToolUseFailure for a call whose PreToolUse already ran but that
+        will not execute (rejected, denied, or invalid after mutation)."""
+        if not self._hooks:
+            return
+        await self._hooks.emit(
+            "PostToolUseFailure",
+            {"tool_name": call.name, "tool_input": _tool_input_for_hooks(tool, call.arguments), "error": reason},
+            tool_name=call.name,
+            session_id=self._session_id,
+        )
+
+    async def _mutated_input_requires_approval(
+        self, call: ParsedToolCall, tool: Tool, turn_context: Mapping[str, Any]
+    ) -> bool:
+        """Whether a PreToolUse-mutated, already-approved call needs a fresh
+        approval. Only predicates can decide differently on new arguments: a
+        call-level `require_approval` check, or a callable tool-level one. A
+        bare `require_approval=True` was already satisfied by the decision."""
+        tools: Sequence[Tool] = self.options.get("tools") or []
+        call_level_check = self.options.get("require_approval")
+        if call_level_check is not None:
+            return await tool_requires_approval(call, tools, turn_context, call_level_check)
+        if not callable(get_tool_function(tool).get("require_approval")):
+            return False
+        return await tool_requires_approval(call, tools, turn_context)
+
     async def _execute_calls_to_unsent_results(
         self,
         calls: Sequence[ParsedToolCall],
@@ -854,9 +989,32 @@ class ModelResult:
             self._session_id = self._state.id if self._state is not None else generate_conversation_id()
 
             tools: Sequence[Tool] = self.options.get("tools") or []
+            has_decisions = bool(self.options.get("approve_tool_calls") or self.options.get("reject_tool_calls"))
+            # Decisions apply only to a conversation paused for them.
+            is_decision_resume = bool(
+                self._state is not None
+                and self._state.status in {"awaiting_approval", "awaiting_hitl"}
+                and self._state.pending_tool_calls
+                and has_decisions
+            )
+
+            # Resolved once: the paused-resume check below needs the turn-0
+            # input, and caller-supplied async parameter functions must not run
+            # twice.
+            request = await resolve_async_functions(self.options["request"], {"number_of_turns": 0})
+
+            # Paused for a caller decision but none was supplied: stay paused.
+            # Continuing would flip the status to in_progress and send a fresh
+            # request past calls that still owe a decision. Nothing is sent and
+            # nothing is saved (the supplied input is dropped); every response
+            # and stream getter raises the explicit pause error.
+            if not has_decisions and self._stays_paused_without_decisions(request.get("input")):
+                return None
+
+            if not is_decision_resume:
+                await self._mark_state_in_progress()
             await self._emit_session_start(tools)
 
-            request = await resolve_async_functions(self.options["request"], {"number_of_turns": 0})
             request["stream"] = True
             base_input = request.get("input")
 
@@ -885,10 +1043,7 @@ class ModelResult:
                 fresh_input = hooked_array[len(historical_function_calls) :]
             if self._state is not None:
                 request["input"] = append_to_messages(historical_input, fresh_input)
-                if not (
-                    self._state.pending_tool_calls
-                    and (self.options.get("approve_tool_calls") or self.options.get("reject_tool_calls"))
-                ):
+                if not is_decision_resume:
                     self._fresh_items_for_state = list(fresh_input)
             elif fresh_input:
                 request["input"] = fresh_input
@@ -897,12 +1052,14 @@ class ModelResult:
             is_resume_turn = self._resuming_from_client_tools
             if is_resume_turn:
                 current_request = _clear_forced_tool_choice(current_request)
-            if (
-                self._state is not None
-                and self._state.pending_tool_calls
-                and (self.options.get("approve_tool_calls") or self.options.get("reject_tool_calls"))
-            ):
-                current_request = await self._build_resume_request(request)
+            if is_decision_resume:
+                resumed_request = await self._build_resume_request(request)
+                if resumed_request is None:
+                    # Decisions covered only some pending calls (or an approved
+                    # HITL call paused again): the conversation stays paused
+                    # and no model request is sent.
+                    return None
+                current_request = resumed_request
                 is_resume_turn = True
 
             final_response = None
@@ -962,6 +1119,41 @@ class ModelResult:
                 stop_when = self.options.get("stop_when")
                 stop_conditions = list(stop_when) if isinstance(stop_when, list) else ([stop_when] if stop_when else [])
                 stopped_by_stop_when = False
+                if (
+                    turn_number == 0
+                    and self.options.get("allow_final_response") is False
+                    and self._has_approval_configured(tools)
+                    and stop_conditions
+                    and await is_stop_condition_met(stop_conditions, self._steps)
+                ):
+                    # Upstream gates the initial response for approval before
+                    # checking stop_when. With allow_final_response=False a met
+                    # stop condition means no call from this response runs, so
+                    # pausing for an approval-gated call must not execute its
+                    # auto-approved siblings: they are saved as skipped results
+                    # so the paused turn stays well-formed for the resume.
+                    self._assert_unique_call_ids(calls, tools)
+                    turn_context = {"number_of_turns": turn_number + 1, "turn_request": current_request}
+                    requires_approval, executable_calls, gate_results = await self._resolve_approval_gate(
+                        calls, tools, turn_context
+                    )
+                    if requires_approval:
+                        if self.options.get("state") is None:
+                            names = ", ".join(call.name for call in requires_approval)
+                            raise ValueError(f"Tool(s) require approval but no state accessor is configured: {names}")
+                        resolved_ids = {result.call_id for result in gate_results}
+                        gate_results.extend(
+                            create_rejected_result(call.id, call.name, "Tool execution skipped: stop condition met")
+                            for call in executable_calls
+                            if call.id not in resolved_ids and self._call_is_auto_resolvable(call, tools)
+                        )
+                        await self._save_state(
+                            pending_tool_calls=requires_approval,
+                            unsent_tool_results=gate_results or None,
+                            status="awaiting_approval",
+                        )
+                        self._final_response = final_response
+                        return final_response
                 while stop_conditions and await is_stop_condition_met(stop_conditions, self._steps):
                     stop_decision = await self._run_stop_hook(force_resume_count, current_request)
                     if stop_decision == "resume":
@@ -1125,8 +1317,6 @@ class ModelResult:
                             "result": {"error": str(result["error"])}
                             if result.get("error") is not None
                             else result.get("result"),
-                            "preliminaryResults": result.get("preliminary_results"),
-                            "preliminary_results": result.get("preliminary_results"),
                             "timestamp": _now_ms(),
                         }
                     )
@@ -1159,7 +1349,7 @@ class ModelResult:
                 next_params = await execute_next_turn_params_functions(executed_calls, tools, current_request)
                 preserve_tool_choice = False
                 if next_params:
-                    if "tool_choice" in next_params or "toolChoice" in next_params:
+                    if "tool_choice" in next_params:
                         current_request = {
                             k: v for k, v in current_request.items() if k not in {"tool_choice", "toolChoice"}
                         }
@@ -1228,15 +1418,21 @@ class ModelResult:
                 )
             seen.add(call.id)
 
-    async def _build_resume_request(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+    async def _build_resume_request(self, request: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """Apply approve/reject decisions to the pending calls.
+
+        Returns the resume request when every pending call is resolved, or
+        `None` when the conversation stays paused -- decisions covered only
+        some pending calls, or an approved HITL call paused again. In that case
+        the executed/rejected results are persisted as unsent results, the
+        undecided calls stay on `pending_tool_calls`, and no request is sent.
+        """
         self._fresh_items_for_state = []
-        approved = set(self.options.get("approve_tool_calls") or [])
-        rejected = set(self.options.get("reject_tool_calls") or [])
-        outputs: List[Any] = []
-        if self._state is not None and self._state.unsent_tool_results:
-            outputs.extend(unsent_results_to_api_format(self._state.unsent_tool_results))
+        prior_unsent: List[UnsentToolResult] = list(self._state.unsent_tool_results or []) if self._state else []
+        outputs: List[Any] = list(unsent_results_to_api_format(prior_unsent)) if prior_unsent else []
+        new_unsent: List[UnsentToolResult] = []
         pending: List[ParsedToolCall] = self._state.pending_tool_calls if self._state is not None else []
-        unsent_ids = [result.call_id for result in (self._state.unsent_tool_results or [])] if self._state else []
+        unsent_ids = [result.call_id for result in prior_unsent]
         seen_ids: set[str] = set(unsent_ids)
         for call in pending or []:
             if call.id in seen_ids:
@@ -1245,19 +1441,120 @@ class ModelResult:
                     "refusing to resume because approvals are matched to calls by call_id."
                 )
             seen_ids.add(call.id)
-        for call in pending or []:
+        pending_by_id = {call.id: call for call in pending or []}
+        # Calls that stay pending, keyed by id: undecided calls, approved calls
+        # whose PreToolUse mutation needs its own approval, and approved HITL
+        # calls that paused again. Kept in pending order (see below).
+        still_pending: Dict[str, ParsedToolCall] = {}
+        hitl_paused_ids: set[str] = set()
+
+        def record_rejection(call: ParsedToolCall, reason: str) -> None:
+            outputs.append(self._rejected_output(call.id, reason))
+            new_unsent.append(create_rejected_result(call.id, call.name, reason))
+
+        # Upstream order: approvals (in decision order), then rejections.
+        for call_id in self.options.get("approve_tool_calls") or []:
+            found = pending_by_id.get(call_id)
+            if found is None:
+                continue
+            call = found
             tool = self._find_tool(call.name, self.options.get("tools") or [])
-            if call.id in rejected:
-                outputs.append(self._rejected_output(call.id, "Tool call rejected by user"))
-            elif call.id in approved and tool and is_auto_resolvable_tool(tool):
-                turn_context = {"number_of_turns": 0}
-                outcome = await self._run_tool_with_hooks(tool, call, turn_context)
-                if outcome["type"] == "parse_error":
-                    outputs.append(self._rejected_output(call.id, outcome["error_message"]))
-                elif outcome["type"] == "hook_blocked":
-                    outputs.append(self._rejected_output(call.id, outcome["reason"]))
-                elif outcome["result"] is not None:
-                    outputs.append(await self._tool_result_to_output(outcome["call"], tool, outcome["result"]))
+            if not tool or not is_auto_resolvable_tool(tool):
+                record_rejection(call, "Tool not found or not executable")
+                continue
+            turn_context = {"number_of_turns": 0}
+            effective_input = call
+            if self._hooks and call.pre_tool_use_applied is not True and not isinstance(call.arguments, str):
+                # PreToolUse did not run before this call was persisted, so it
+                # runs now. The human approved the original arguments; a
+                # mutation needs its own approval when an approval predicate
+                # could decide differently on the new arguments.
+                blocked_reason, prepared = await self._emit_pre_tool_use(tool, call)
+                if blocked_reason is not None:
+                    record_rejection(call, blocked_reason)
+                    continue
+                mutated = prepared is not call
+                prepared = dataclasses.replace(prepared, pre_tool_use_applied=True)
+                if mutated:
+                    if not _arguments_validate(tool, prepared.arguments):
+                        reason = f'PreToolUse produced invalid input for "{call.name}"'
+                        await self._emit_prepared_failure(tool, prepared, reason)
+                        record_rejection(call, reason)
+                        continue
+                    if await self._mutated_input_requires_approval(prepared, tool, turn_context):
+                        decision, decision_reason = await self._emit_permission_request(
+                            prepared, self.options.get("tools") or []
+                        )
+                        if decision == "deny":
+                            denial = decision_reason or "Denied by PermissionRequest hook"
+                            await self._emit_prepared_failure(tool, prepared, denial)
+                            record_rejection(call, denial)
+                            continue
+                        if decision != "allow":
+                            still_pending[call.id] = prepared
+                            continue
+                effective_input = prepared
+            outcome = await self._run_tool_with_hooks(tool, effective_input, turn_context)
+            if outcome["type"] == "parse_error":
+                record_rejection(call, outcome["error_message"])
+            elif outcome["type"] == "hook_blocked":
+                record_rejection(call, outcome["reason"])
+            elif outcome["result"] is None:
+                # An approved HITL call paused again (on_tool_called returned
+                # None): it stays pending as awaiting_hitl.
+                hitl_paused_ids.add(call.id)
+                still_pending[call.id] = effective_input
+            else:
+                effective_call = outcome["call"]
+                result = outcome["result"]
+                if result.get("error") is not None:
+                    outputs.append(await self._tool_result_to_output(effective_call, tool, result))
+                    new_unsent.append(create_rejected_result(call.id, call.name, str(result["error"])))
+                else:
+                    # `to_model_output` runs exactly once per result.
+                    is_content, model_output = await self._model_output_value(
+                        effective_call, tool, result.get("result")
+                    )
+                    outputs.append(
+                        {
+                            "type": "function_call_output",
+                            "id": f"output_{call.id}",
+                            "callId": call.id,
+                            "output": model_output if is_content else json_dumps(model_output),
+                        }
+                    )
+                    new_unsent.append(create_unsent_result(effective_call.id, effective_call.name, model_output))
+
+        approved_ids = set(self.options.get("approve_tool_calls") or [])
+        for call_id in self.options.get("reject_tool_calls") or []:
+            found = pending_by_id.get(call_id)
+            if found is None:
+                continue
+            call = found
+            reason = "Rejected by user"
+            if call.pre_tool_use_applied is True:
+                tool = self._find_tool(call.name, self.options.get("tools") or [])
+                if tool is not None:
+                    await self._emit_prepared_failure(tool, call, reason)
+            record_rejection(call, reason)
+
+        rejected_ids = set(self.options.get("reject_tool_calls") or [])
+        remaining: List[ParsedToolCall] = [
+            still_pending.get(call.id, call)
+            for call in pending or []
+            if call.id in still_pending or (call.id not in approved_ids and call.id not in rejected_ids)
+        ]
+
+        if remaining:
+            undecided = [call for call in remaining if call.id not in hitl_paused_ids]
+            combined_unsent = [*prior_unsent, *new_unsent]
+            await self._save_state(
+                pending_tool_calls=remaining,
+                unsent_tool_results=combined_unsent or None,
+                status="awaiting_approval" if undecided else "awaiting_hitl",
+            )
+            return None
+
         updated_messages = append_to_messages(self._state.messages, outputs) if self._state is not None else outputs
         await self._save_state(
             messages=updated_messages,
@@ -1335,7 +1632,33 @@ class ModelResult:
     # -- public streaming/result surface ------------------------------------
 
     async def get_response(self) -> Any:
-        return await self._ensure_task()
+        """The final round's response. In a multi-round tool loop its `usage`
+        covers that one generation only; use `get_usage()` for run totals.
+
+        Raises the explicit pause error when a resume left the conversation
+        paused (no decisions, or decisions for only some pending calls)."""
+        response = await self._ensure_task()
+        if response is None:
+            raise self._response_unavailable_error()
+        return response
+
+    async def get_usage(self) -> Dict[str, Any]:
+        """Aggregate token/cost usage across every model call this run made:
+        the initial request, each tool-round follow-up, the empty-final retry,
+        the `allow_final_response` final turn, and approval-resume requests.
+
+        Same `SessionUsageTotals` shape and numbers as the `SessionEnd`
+        hook's `total_usage`, and available without any hooks configured.
+        Awaits run completion like `get_response()`, but never raises: a failed
+        or paused run reports the totals accrued so far (`model_calls: 0` and
+        zeroed tokens when no call completed), with a warning for the swallowed
+        cause. `cost` is present only when some call reported it.
+        """
+        try:
+            await self._ensure_task()
+        except Exception as error:  # noqa: BLE001 - documented never-raises accessor
+            warnings.warn(f"[get_usage] run failed; reporting totals accrued so far: {error}", stacklevel=2)
+        return self._snapshot_session_usage()
 
     async def get_text(self) -> str:
         response = await self.get_response()
@@ -1389,8 +1712,6 @@ class ModelResult:
                     "tool_call_id": get_field(event, "tool_call_id", get_field(event, "toolCallId")),
                     "source": get_field(event, "source", "client"),
                     "result": get_field(event, "result"),
-                    "preliminaryResults": get_field(event, "preliminaryResults"),
-                    "preliminary_results": get_field(event, "preliminary_results"),
                 }
             elif typ == "tool.call_output":
                 yield {"type": "tool_call_output", "output": get_field(event, "output")}
@@ -1507,7 +1828,7 @@ class ModelResult:
         yield {"type": "message.complete", "response": await self.get_response()}
 
     async def requires_approval(self) -> bool:
-        await self.get_response()
+        await self._ensure_task()
         state = self._state
         return bool(
             state
@@ -1518,11 +1839,11 @@ class ModelResult:
         )
 
     async def get_pending_tool_calls(self) -> List[ParsedToolCall]:
-        await self.get_response()
+        await self._ensure_task()
         return list(self._state.pending_tool_calls or []) if self._state else []
 
     async def get_state(self) -> Any:
-        await self.get_response()
+        await self._ensure_task()
         return self._state
 
     def cancel(self) -> None:

@@ -27,6 +27,32 @@ def from_chat_messages(messages: Sequence[Mapping[str, Any]]) -> List[Dict[str, 
                     "output": _content_to_string(msg.get("content")),
                 }
             )
+        elif role == "assistant":
+            content = _content_to_string(msg.get("content"))
+            tool_calls = msg.get("tool_calls")
+            if tool_calls is None:
+                tool_calls = msg.get("toolCalls")
+            tool_calls = list(tool_calls or [])
+            # Skip the message item only when there is no content AND tool
+            # calls take its place; an empty assistant message with no tool
+            # calls still round-trips as an empty message.
+            if content or not tool_calls:
+                output.append({"type": "message", "role": role, "content": content})
+            for call in tool_calls:
+                function = get_field(call, "function")
+                call_id = get_field(call, "id")
+                output.append(
+                    {
+                        "type": "function_call",
+                        "callId": call_id,
+                        "id": call_id,
+                        "name": get_field(function, "name"),
+                        # Chat-format arguments are already a JSON string;
+                        # forward them as-is rather than re-encoding.
+                        "arguments": get_field(function, "arguments"),
+                        "status": "completed",
+                    }
+                )
         else:
             output.append({"type": "message", "role": role, "content": _content_to_string(msg.get("content"))})
     return output

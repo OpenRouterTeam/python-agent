@@ -60,11 +60,20 @@ async def test_distinct_ids_still_run_only_the_approved_call() -> None:
     assert state.stored is not None
     assert [c.id for c in state.stored.pending_tool_calls or []] == ["call_a", "call_b"]
 
-    await call_model(
-        client, {"model": "m", "input": "continue", "tools": tools, "state": state, "approve_tool_calls": ["call_a"]}
-    ).get_response()
+    # Upstream #131: a decision for only some pending calls leaves the
+    # conversation paused on the undecided ones; no model request is sent.
+    with pytest.raises(RuntimeError, match="awaiting approval.*call_b"):
+        await call_model(
+            client,
+            {"model": "m", "input": "continue", "tools": tools, "state": state, "approve_tool_calls": ["call_a"]},
+        ).get_response()
 
     assert executed == ["read_config"]
+    assert len(client.requests) == 1
+    assert state.stored is not None
+    assert state.stored.status == "awaiting_approval"
+    assert [c.id for c in state.stored.pending_tool_calls or []] == ["call_b"]
+    assert [r.call_id for r in state.stored.unsent_tool_results or []] == ["call_a"]
 
 
 async def test_auto_executed_batch_with_duplicate_ids_runs_nothing() -> None:
