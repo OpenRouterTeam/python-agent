@@ -102,6 +102,10 @@ class ToolFunction(TypedDict, total=False):
     on_response_received: Callable[..., object]
     to_model_output: ToModelOutputFunction
     next_turn_params: Mapping[str, Callable[..., object]]
+    #: Provider-enforced strict argument adherence; unset keeps the default.
+    strict: bool
+    #: Caller-owned JSON Schema serialized instead of `input_schema`.
+    wire_input_schema: Mapping[str, object]
 
 
 class ClientTool(TypedDict, total=False):
@@ -133,7 +137,6 @@ class ToolExecutionResult(TypedDict, total=False):
     #: locally-defined tools. See `is_mcp_tool` / `mark_mcp`.
     source: Literal["client", "mcp"]
     result: object
-    preliminary_results: List[object]
     error: BaseException
 
 
@@ -163,8 +166,6 @@ class ToolResultEvent(TypedDict, total=False):
     #: otherwise. See `is_mcp_tool` / `mark_mcp`.
     source: Literal["client", "mcp"]
     result: object
-    preliminaryResults: List[object]
-    preliminary_results: List[object]
     timestamp: int
 
 

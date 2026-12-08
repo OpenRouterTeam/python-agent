@@ -52,13 +52,27 @@ def convert_tools_to_api_format(tools: Sequence[Tool]) -> List[Dict[str, Any]]:
             converted.append(dict(config) if isinstance(config, Mapping) else {})
             continue
         fn = get_tool_function(item)
+        wire_schema = fn.get("wire_input_schema")
+        # A caller-owned wire schema is sent verbatim (sanitized of `~` keys,
+        # which also copies it so the caller's dict is never mutated); the
+        # `input_schema` still validates the call.
+        parameters = (
+            sanitize_json_schema(dict(wire_schema))
+            if isinstance(wire_schema, Mapping)
+            else schema_to_json_schema(fn.get("input_schema"))
+        )
         api: Dict[str, Any] = {
             "type": "function",
             "name": fn.get("name"),
-            "parameters": schema_to_json_schema(fn.get("input_schema")),
+            "parameters": parameters,
         }
         if fn.get("description") is not None:
             api["description"] = fn["description"]
+        # Upstream serializes `strict: tool.function.strict ?? null`. An unset
+        # value is omitted here (same as `description`), which the Responses
+        # API treats identically to `null`; an explicit False stays False.
+        if fn.get("strict") is not None:
+            api["strict"] = fn["strict"]
         converted.append(api)
     return converted
 
@@ -92,7 +106,9 @@ async def execute_generator_tool(
 ) -> Dict[str, Any]:
     fn = get_tool_function(tool)
     source = "mcp" if is_mcp_tool(tool) else "client"
-    preliminary: List[Any] = []
+    # Yields are broadcast live through `on_preliminary_result` and are not
+    # accumulated: the result carries no `preliminary_results` history
+    # (upstream 1.0.0 dropped `preliminaryResults` to bound memory).
     try:
         args = validate_schema(fn.get("input_schema"), tool_call.arguments)
         produced = fn["execute"](args, context)
@@ -107,7 +123,6 @@ async def execute_generator_tool(
         has_pending_output = False
 
         async def emit_preliminary(event: Any) -> None:
-            preliminary.append(event)
             if on_preliminary_result is not None:
                 await maybe_await(on_preliminary_result(tool_call.id, event))
 
@@ -146,7 +161,6 @@ async def execute_generator_tool(
             "tool_name": tool_call.name,
             "source": source,
             "result": final,
-            "preliminary_results": preliminary,
         }
     except Exception as exc:
         return {
@@ -154,7 +168,6 @@ async def execute_generator_tool(
             "tool_name": tool_call.name,
             "source": source,
             "result": None,
-            "preliminary_results": preliminary,
             "error": exc,
         }
 

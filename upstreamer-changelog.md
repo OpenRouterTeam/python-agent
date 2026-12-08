@@ -1,5 +1,48 @@
 # openrouter-agent-sdk Changelog
 
+## Unreleased — partial sync toward `@openrouter/agent` 1.3.2
+
+This brings over part of the `@openrouter/agent` 0.9.0–1.3.2 changes. The package version stays at `0.8.3` because this is not yet a full 1.3.2 port (see *Not yet ported*).
+
+### New API
+
+- **`ModelResult.get_usage()`** returns token and cost totals summed over every model call in a run: the initial request, each tool round, the empty-final retry, the final `allow_final_response` turn, and approval-resume requests. It has the same shape as the `SessionEnd` hook's `total_usage` and works without any hooks. It never raises: a failed or paused run reports what was spent so far and emits a warning naming the cause. `cost` appears only when the API reported it. `get_response()` still returns only the final round's response.
+- **`tool(..., strict=True | False)`** puts the provider's strict argument-adherence flag on the tool definition sent to the model.
+- **`tool(..., execute=False, wire_input_schema={...})`** lets a manual tool send its own JSON Schema to the model. Keys starting with `~` are stripped and your dict is not modified. `input_schema` still validates the call. `mark_mcp(tool, wire_input_schema=...)` does the same for MCP-wrapped tools.
+- **`call_model(..., active_tools=[...])`** sends, and allows execution of, only the named subset of `tools`. Server tools are always kept and unknown names are ignored. If the filter (or an explicitly empty `tools` list) leaves nothing, the `tools` key is left out of the request instead of being sent as `[]`.
+- **`next_turn_params` can set `tool_choice`**, so a tool can widen or narrow which tools the model may call next turn while the `tools` array stays identical across turns (this keeps the prompt cache). The function's context now includes the current `tool_choice`, and missing request fields get upstream's defaults (`[]`, `""` or `None`).
+
+### Behavior changes
+
+- **Breaking:** generator tools no longer keep their yields. Preliminary events still stream live as `tool.preliminary_result`, but tool results and `tool.result` / `tool_result` events no longer include `preliminary_results` / `preliminaryResults`. This matches upstream 1.0.0.
+- **Security:** approval decisions are de-duplicated, so an ID listed twice cannot run a tool twice. An ID that appears in both `approve_tool_calls` and `reject_tool_calls` raises `ValueError` before anything runs.
+- **Security:** only an approve or reject decision releases an approval gate. Resuming an `awaiting_approval` conversation with no decisions, or with decisions for only some of the pending calls, now stays paused and sends no request. Previously it sent a new request and dropped the undecided calls. Results from calls that did get a decision are saved and replayed once the rest are decided. An `awaiting_hitl` conversation still resumes when `input` carries a `function_call_output` for a paused call. An approved HITL call that pauses again stays pending as `awaiting_hitl`. A paused status with no pending calls continues normally.
+- **Security:** when a `PreToolUse` hook rewrites the arguments of an already-approved call on resume, those new arguments need their own approval if a `require_approval` predicate (tool-level callable or call-level) could decide differently. A bare `require_approval=True` was already satisfied by the decision, so it is not asked again. A rewrite that fails `input_schema` is rejected ("PreToolUse produced invalid input for ...") instead of pausing for approval.
+- On an approval resume, results reach the model in upstream's order: approved calls first (in the order you listed them), then rejected calls. A rejected call now sends the model "Rejected by user" (previously "Tool call rejected by user"). When a call that already went through `PreToolUse` is rejected, denied, or invalidated, the `PostToolUseFailure` hook fires.
+- While a resume leaves the conversation paused, `get_response()`, `get_text()`, `get_tool_calls()` and every stream getter raise an error that names the pause, lists up to 10 pending call IDs, and says when the `input` you supplied was dropped. `requires_approval()`, `get_pending_tool_calls()` and `get_state()` keep working.
+- **Security:** with `allow_final_response=False`, if a `stop_when` condition is already met on the first response, pausing for an approval-gated call no longer runs its auto-approved sibling calls. They are saved as skipped results ("Tool execution skipped: stop condition met") instead.
+- A `PreToolUse` `mutated_input` is now stored and executed raw, the same as upstream. `input_schema` parses it once, when the tool runs. Before this, the parsed value was stored, so validators that transform their input (for example a Pydantic `field_validator`) ran twice on hook-rewritten arguments.
+- `from_chat_messages` now turns assistant `tool_calls` (or `toolCalls`) into `function_call` items and passes their already-serialized `arguments` through unchanged. A message with both text and tool calls produces both items, so converted Chat history with tool calls can go straight to `call_model`.
+- `next_turn_params` now runs functions in `tools` order, once per call. Keys it does not recognize are skipped with a warning instead of being written into the request, and upstream's camelCase spellings (`toolChoice`, `maxOutputTokens`, `topP`, `topK`) are accepted as aliases. Arguments that are not an object raise a descriptive `TypeError`.
+
+### Compatibility notes
+
+- When `strict` is not set, the key is left out of the wire definition. Upstream sends `strict: null`; both mean "provider default".
+- Passing `wire_input_schema` to an executable or HITL tool raises `ValueError`. Upstream rejects this only at type-check time.
+- `get_usage()` waits for the whole run, the same as every other getter, because this port drives the tool loop in a single task. Upstream does not advance an approval-resumed run when usage is read before any other getter. Here, reading usage on such a run finishes it the same way `get_response()` would.
+
+### Not yet ported
+
+These upstream 0.9.0–1.3.2 features are not in this package yet:
+
+- async tools: the `run()` tool interface, `background`/`deferred` lifecycles, `resume_tool_results`, the `task` check-in/steer tool, steering, `tool.agent()` subagents, tool concurrency limits, and per-tool and run-level cancellation and timeouts
+- doom-loop detection
+- tool sets (`create_tool_set`)
+- opt-in stream-replay compaction (`stream_replay`)
+- upstream's exact rule for relaxing a forced `tool_choice` on follow-up turns
+- binding deferred tasks to a tool fingerprint
+- MCP integration, including tool annotations (out of scope for this port)
+
 ## 0.8.3 — tool execution, schema, and lifecycle-hook hardening
 
 Downstream-only fixes on top of the 0.8.0 port; no new upstream work.

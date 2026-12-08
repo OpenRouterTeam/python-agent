@@ -118,3 +118,24 @@ async def test_unsent_result_from_approval_pause_applies_to_model_output_on_resu
     assert PRIVATE not in outputs["call_lookup"]
     assert json.loads(outputs["call_lookup"]) == {"public_status": "ok"}
     assert {"to_model_output": PARSED_ARGS} in seen
+
+
+async def test_approved_call_on_resume_applies_to_model_output_exactly_once() -> None:
+    seen: List[Dict[str, Any]] = []
+    state = MemoryStateAccessor()
+    gated = _lookup_tool(seen, require_approval=True)
+
+    await call_model(
+        QueuedClient([tool_call_response("r1", "lookup", call_id="call_lookup", arguments=RAW_ARGS)]),
+        {"model": "m", "input": "lookup", "tools": [gated], "state": state},
+    ).get_response()
+    assert seen == []
+
+    client = QueuedClient([text_response("r2", "done")])
+    await call_model(
+        client,
+        {"model": "m", "input": [], "tools": [gated], "state": state, "approve_tool_calls": ["call_lookup"]},
+    ).get_text()
+
+    assert seen == [{"execute": PARSED_ARGS}, {"to_model_output": PARSED_ARGS}]
+    assert json.loads(_outputs(client.requests[0])["call_lookup"]) == {"public_status": "ok"}
