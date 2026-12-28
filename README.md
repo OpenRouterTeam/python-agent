@@ -69,7 +69,7 @@ asyncio.run(main())
 
 ## Streaming
 
-`call_model` returns a `ModelResult`. The result can be consumed multiple ways; each method works from the same completed run so concurrent consumers do not steal events from each other.
+`call_model` returns a `ModelResult`. The result can be consumed multiple ways; every method reads the same run, so concurrent consumers do not steal events from each other. Cancelling one consumer leaves the run going; `result.cancel()` stops it.
 
 ```python
 result = call_model(client, {"model": model, "input": prompt, "tools": tools})
@@ -86,9 +86,18 @@ async for delta in result.get_reasoning_stream():
 async for event in result.get_tool_stream():
     print(event)
 
+# The first response's calls, without executing them
 async for call in result.get_tool_calls_stream():
     print(call.name, call.arguments)
+
+# Items repeat, with the same id, as their content grows
+async for item in result.get_items_stream():
+    render(item)
+
+usage = await result.get_usage()  # totals over every model call, not just the last
 ```
+
+Late consumers replay the whole run by default. For long runs, `"stream_replay": "active-consumers"` drops events once every attached consumer has read them.
 
 ## Tool Variants
 
@@ -132,6 +141,59 @@ approve_wire = tool(
 )
 ```
 
+### Background, deferred, and subagent tools
+
+`run` tools take a `lifecycle`. A `"background"` tool does not hold up the loop: work that finishes within `grace_ms` (default 250) behaves like a normal call, otherwise the model gets a placeholder and the result is delivered when it settles.
+
+```python
+async def render(params, ctx):
+    ctx["on_message"](lambda message: print("steered:", message))
+    async for pct in start_render(params.script, cancel=ctx["signal"]):
+        yield {"pct": pct}          # task log and preliminary events
+    yield {"url": "https://..."}    # the final yield is the result
+
+render_video = tool(
+    name="render_video",
+    input_schema=RenderInput,
+    output_schema=RenderOutput,
+    lifecycle="background",
+    timeout_ms=300_000,
+    run=render,
+)
+```
+
+A `"deferred"` tool hands the work to an external system. The conversation pauses with status `"awaiting_async_tools"` until you complete the task, from any process that can load the state:
+
+```python
+legal_review = tool(
+    name="legal_review",
+    input_schema=ReviewInput,
+    output_schema=ReviewOutput,
+    lifecycle="deferred",
+    run=lambda params, ctx: ctx["defer"](open_ticket(params)),
+)
+
+# In an authenticated webhook handler:
+await legal_review.resolve(
+    client, state=state, task_id=ticket_id, output={"approved": True}, run={"model": model}
+)
+```
+
+`tool.agent(...)` makes a tool whose work is a child `call_model` conversation:
+
+```python
+researcher = tool.agent(
+    name="research",
+    input_schema=TopicInput,
+    output_schema=TextOutput,  # a model with a `text: str` field
+    agent=lambda params, ctx: {"model": model, "input": f"Research: {params.topic}", "tools": [search]},
+)
+```
+
+When any long-running tool is present, the model also gets one built-in `task` tool to check, steer, fetch, or cancel tasks. From code, use `get_async_tasks()`, `send_to_task()`, `cancel_task()`, and `queue_user_message()`. The `async_tools` option controls what happens to unfinished work when the run ends (`on_run_end`: `"drain"`, `"detach"`, or `"cancel"`).
+
+### Server tools
+
 Server tools pass through to OpenRouter unchanged.
 
 ```python
@@ -163,9 +225,64 @@ result = call_model(
 )
 ```
 
+Context writes are validated against the tool's `context_schema` (or `shared_context_schema`); without a schema, or without a `context` option, they do nothing.
+
+A paused conversation resumes only with a decision. Calling `call_model` on it without `approve_tool_calls` / `reject_tool_calls` sends nothing, and the response getters raise an error naming the pending calls. A HITL pause also resumes when `input` carries a `function_call_output` for a pending call.
+
+## Cancellation, Timeouts, and Concurrency
+
+```python
+from openrouter_agent import CancelSignal
+
+signal = CancelSignal()  # a plain asyncio.Event works too
+result = call_model(
+    client,
+    {
+        "model": model,
+        "input": prompt,
+        "tools": tools,
+        "signal": signal,            # aborts the request, tools, and background tasks
+        "tool_timeout_ms": 10_000,   # default deadline; a tool's own `timeout_ms` wins
+        "tool_concurrency": {"round": 4, "background": 8},
+    },
+    {"timeout_ms": 60_000},          # per model request
+)
+```
+
+Tools run in parallel within a round; set `max_concurrency` on a tool to limit it. A deadline bounds how long the round waits, not the tool body: the model gets a `tool_timeout` error, `ctx["signal"]` fires, and a body that ignores it keeps running with its result discarded.
+
+## Doom-Loop Detection
+
+`"doom_loop": True` catches runs that repeat the same call or text without progress, and responds in steps: observe (2 repeats), block (3), stop (6). `steer` and `escalate` rungs are opt-in:
+
+```python
+"doom_loop": {
+    "ladder": {"observe": 2, "steer": 3, "escalate": 4, "block": 5, "stop": 8},
+    "escalation": {"model": "anthropic/claude-opus-4.5", "advisor": True},
+}
+```
+
+Set `loop_key` on a tool to define what makes two calls identical (`loop_key=["command", "cwd"]` or a function), or `loop_key=False` for tools that legitimately repeat, such as pollers. The `DoomLoopDetected` hook can override each action.
+
+## Tool Sets
+
+`create_tool_set` declares which tools are active, statically or by predicate:
+
+```python
+from openrouter_agent import create_tool_set
+
+tool_set = create_tool_set(tools=[list_orders, refund]).activate_when(
+    "refund", lambda data: data["context"]["is_admin"]
+)
+snapshot = tool_set.resolve({"context": {"is_admin": False}})
+result = call_model(client, {"model": model, "input": prompt, **snapshot["call_model"]})
+```
+
+`active_tools` also works on its own to send a subset of `tools`.
+
 ## Lifecycle Hooks
 
-Pass a `HooksManager` (or an inline `{hook_name: [HookEntry(...)]}` dict of built-in hooks) via `hooks=` to observe or intervene in a run: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SessionStart`, `SessionEnd`, and `PostModelCall`. Handlers receive a validated payload dict and a `LifecycleHookContext` (`session_id`, `hook_name`, `cancel_event`).
+Pass a `HooksManager` (or an inline `{hook_name: [HookEntry(...)]}` dict of built-in hooks) via `hooks=` to observe or intervene in a run: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SessionStart`, `SessionEnd`, `PostModelCall`, and `DoomLoopDetected`. Handlers receive a validated payload dict and a `LifecycleHookContext` (`session_id`, `hook_name`, `cancel_event`).
 
 ```python
 from openrouter_agent import HookEntry, HookName, HooksManager
@@ -188,6 +305,8 @@ The built-ins mirror the TypeScript package and OR together when provided as a l
 - `max_tokens_used(n)`
 - `max_cost(dollars)`
 - `finish_reason_is(reason)`
+
+Conditions are checked against completed tool rounds: `step_count_is(1)` stops after one round has run, and `step_count_is(0)` stops on the first response. Without `stop_when`, the loop runs until the model stops calling tools.
 
 When a stop condition fires while the model is still emitting tool calls, `call_model` makes one more turn with `tool_choice="none"` by default (tools stay in the request so the prompt-cache prefix survives) so the run ends with a natural-language answer. `allow_final_response` tunes this: `True` or omitted appends `DEFAULT_FINAL_RESPONSE_DIRECTIVE` as a user message, a non-empty string replaces the wording, `""` appends nothing, and `False` disables the extra turn entirely.
 

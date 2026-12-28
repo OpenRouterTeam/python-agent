@@ -32,7 +32,7 @@ def _tool(name: str, executed: List[str], next_turn_params: Dict[str, Any] | Non
         ("tool_choice", {"type": "web_search_preview"}),
     ],
 )
-async def test_specific_forced_tool_choice_is_cleared_on_followup_turn(key: str, forced_choice: Any) -> None:
+async def test_specific_forced_tool_choice_is_relaxed_to_auto_on_followup_turn(key: str, forced_choice: Any) -> None:
     executed: List[str] = []
     client = QueuedClient(
         [
@@ -55,7 +55,7 @@ async def test_specific_forced_tool_choice_is_cleared_on_followup_turn(key: str,
     assert executed == ["charge_card"]
     assert len(client.requests) == 2
     assert client.requests[0]["tool_choice"] == forced_choice
-    assert "tool_choice" not in client.requests[1]
+    assert client.requests[1]["tool_choice"] == "auto"
 
 
 async def test_next_turn_params_can_explicitly_set_forced_tool_choice_for_next_turn() -> None:
@@ -91,7 +91,7 @@ async def test_next_turn_params_can_explicitly_set_forced_tool_choice_for_next_t
     assert len(client.requests) == 3
     assert client.requests[0]["tool_choice"] == {"type": "function", "name": "step_one"}
     assert client.requests[1]["tool_choice"] == step_two_choice
-    assert "tool_choice" not in client.requests[2]
+    assert client.requests[2]["tool_choice"] == "auto"
 
 
 @pytest.mark.parametrize(
@@ -206,7 +206,7 @@ async def test_forced_tool_choice_is_not_reapplied_after_approval_resume() -> No
     assert await result.get_text() == "charged once"
     assert executed == ["charge_card"]
     assert len(resumed.requests) == 1
-    assert "tool_choice" not in resumed.requests[0]
+    assert resumed.requests[0]["tool_choice"] == "auto"
 
 
 async def test_forced_tool_choice_is_not_reapplied_after_client_tool_resume() -> None:
@@ -235,4 +235,4 @@ async def test_forced_tool_choice_is_not_reapplied_after_client_tool_resume() ->
 
     assert await result.get_text() == "paid once"
     assert len(resumed.requests) == 1
-    assert "tool_choice" not in resumed.requests[0]
+    assert resumed.requests[0]["tool_choice"] == "auto"

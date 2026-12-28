@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from openrouter_agent import call_model, tool
 from tests._fixtures import (
@@ -118,3 +118,79 @@ async def test_unsent_result_from_approval_pause_applies_to_model_output_on_resu
     assert PRIVATE not in outputs["call_lookup"]
     assert json.loads(outputs["call_lookup"]) == {"public_status": "ok"}
     assert {"to_model_output": PARSED_ARGS} in seen
+
+
+MASK = "[masked]"
+
+
+class AccessArgs(BaseModel):
+    access: str
+    verbose: bool = False
+
+    @field_validator("access")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        return value.lower()
+
+
+def _masking_tool(executions: List[Any], mapper_calls: List[Any], **extra: Any) -> Any:
+    """Masks private output only when it sees the normalized `access`, so raw input would leak it."""
+
+    def execute(params: AccessArgs, _ctx: Any) -> Dict[str, Any]:
+        executions.append(_as_dict(params))
+        return {"secret": PRIVATE}
+
+    def to_model_output(args: Dict[str, Any]) -> Dict[str, Any]:
+        mapper_calls.append({"input": _as_dict(args["input"]), "output": args["output"]})
+        private = _as_dict(args["input"])["access"] == "private"
+        return {
+            "type": "content",
+            "value": [{"type": "input_text", "text": MASK if private else args["output"]["secret"]}],
+        }
+
+    return tool(name="lookup", input_schema=AccessArgs, execute=execute, to_model_output=to_model_output, **extra)
+
+
+async def test_content_output_decided_on_normalized_input_does_not_leak() -> None:
+    executions: List[Any] = []
+    mapper_calls: List[Any] = []
+    lookup = _masking_tool(executions, mapper_calls)
+    client = QueuedClient(
+        [
+            tool_call_response("r1", "lookup", call_id="call_1", arguments='{"access":"PRIVATE"}'),
+            text_response("r2", "done"),
+        ]
+    )
+
+    await call_model(client, {"model": "m", "input": "look it up", "tools": [lookup]}).get_response()
+
+    parsed = {"access": "private", "verbose": False}
+    assert executions == [parsed]
+    assert mapper_calls == [{"input": parsed, "output": {"secret": PRIVATE}}]
+    assert _outputs(client.requests[1]) == {"call_1": [{"type": "input_text", "text": MASK}]}
+    assert PRIVATE not in json.dumps(client.requests)
+
+
+async def test_approved_call_output_is_mapped_before_it_is_sent() -> None:
+    executions: List[Any] = []
+    mapper_calls: List[Any] = []
+    state = MemoryStateAccessor()
+    lookup = _masking_tool(executions, mapper_calls, require_approval=True)
+    first = tool_call_response("r1", "lookup", call_id="call_1", arguments='{"access":"PRIVATE"}')
+
+    await call_model(
+        QueuedClient([first]), {"model": "m", "input": "look it up", "tools": [lookup], "state": state}
+    ).get_response()
+    assert state.stored is not None and state.stored.status == "awaiting_approval"
+    assert executions == []
+
+    client = QueuedClient([text_response("r2", "done")])
+    await call_model(
+        client, {"model": "m", "input": [], "tools": [lookup], "state": state, "approve_tool_calls": ["call_1"]}
+    ).get_response()
+
+    parsed = {"access": "private", "verbose": False}
+    assert executions == [parsed]
+    assert mapper_calls == [{"input": parsed, "output": {"secret": PRIVATE}}]
+    assert _outputs(client.requests[0]) == {"call_1": [{"type": "input_text", "text": MASK}]}
+    assert PRIVATE not in json.dumps(client.requests)

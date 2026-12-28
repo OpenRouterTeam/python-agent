@@ -1,267 +1,298 @@
-PASS WITH WARNINGS
+FAIL
 
-# Port Parity Eval — Python (`@openrouter/agent` 0.7.2 → 0.8.0), second pass
+# Port Parity Eval — Python (`@openrouter/agent` 0.8.0 → 1.3.2), fifth pass
 
-Fresh re-review against upstream commit `680bceb4598f228d3e2ec58e2416e4335cdff059`,
-delta baseline `adc7939f4b7ed85b1a060d13433b8be6063cff73`, scoped to `packages/agent/`.
-This is a second-pass review after a prior FAIL with three findings. All three
-are verified fixed below by reading the code directly (not by trusting the
-converter's summary), and a broader sweep of the rest of the delta and the
-eval's Required Qualities turned up no new material gap — only pre-existing,
-cosmetic items.
+Independent review of upstream `680bceb4598f228d3e2ec58e2416e4335cdff059` →
+`1a07d67cac07b3a2b1654fa2c871faca7618f781`, `packages/agent/` only. The Python side is the uncommitted
+working tree. `src/` means `src/openrouter_agent/`; `up/` means
+`tmp/upstreamer/upstream/packages/agent/src/`.
 
-## Verdict rationale
+## Rationale
 
-All three prior findings are genuinely fixed, confirmed by tracing execution
-and by breaking the fix and watching the test fail. No required public API
-symbol is missing, no load-bearing loop / state / approval-ordering / hooks
-behavior regressed, and the declared version (`0.8.0`) matches what's
-actually ported. Remaining items are documentation/coverage gaps that don't
-change behavior — hence WARNINGS, not FAIL.
+All six previous findings are fixed or documented, but the fix for the first one is incomplete, and that causes
+this FAIL. When a paused human-in-the-loop (HITL) tool is resumed with a `function_call_output`, Python
+validates the tool context even if the tool has no `on_response_received`. Upstream validates it only when
+that hook exists. If the resume request passes a `context` that does not satisfy the schema, for example one
+that covers only other tools, Python raises before sending anything and TypeScript answers.
 
-## Finding 1 (prior FAIL #1) — Stop hook `force_resume` zero-cost retry: FIXED, verified
+This is an undocumented behavioral gap in HITL resume. `eval.md` makes a behavioral gap in the load-bearing
+loop, state, approval ordering, or hooks a FAIL, and allows PASS WITH WARNINGS only when gaps are cosmetic,
+type-level, or documented.
 
-`src/openrouter_agent/model_result.py:677-694`, inside `_run()`:
+The gap is narrow and the fix is to move one line. I tried it on a scratch copy: all 1464 unit tests passed
+and the affected scenarios matched TypeScript. The rest of the port matched closely over about 5,000
+generated side-by-side scenarios. With finding 1 fixed and findings 2-6 fixed or documented, I would expect
+PASS WITH WARNINGS.
 
-```python
-while stop_conditions and await is_stop_condition_met(stop_conditions, self._steps):
-    stop_decision = await self._run_stop_hook(force_resume_count, current_request)
-    if stop_decision == "resume":
-        force_resume_count += 1
-        continue
-    session_end_reason = "max_turns"
-    stopped_by_stop_when = True
-    break
-```
+## New findings
 
-- `is_stop_condition_met` (`stop_conditions.py`) is a pure function over
-  `self._steps` (already-collected `StepResult`s) — it does not call `_send`
-  or `_send_and_track`. The `continue` re-enters the `while` and re-evaluates
-  this pure check against the *same* steps; no request is sent on the
-  "resume" path. This is a faithful match of upstream's
-  `model-result.ts:3050-3068` (`shouldStopExecution()` / `runStopHook()` /
-  `continue`), confirmed by reading both side by side.
-- `tests/unit/test_model_result_hooks.py::test_stop_hook_force_resume_is_a_zero_cost_retry_no_extra_model_request`
-  genuinely pins this: the mock `QueuedResponses` has exactly one queued
-  response, and asserts `len(client.beta.responses.requests) == 1` after a
-  run in which the Stop hook is invoked twice (once forcing resume, once
-  not). If the "resume" branch sent a real request, the mock's second
-  `pop(0)` would raise `IndexError` on the empty list.
-- I verified this is a real regression guard, not an accidental pass: I
-  temporarily replaced the `continue` branch with a version that calls
-  `await self._send_and_track(...)` (simulating the old bug), reran the test,
-  and both `test_stop_hook_force_resume_is_a_zero_cost_retry_no_extra_model_request`
-  and `test_stop_hook_force_resume_then_falls_through_to_normal_tool_round`
-  failed immediately with `IndexError: pop from empty list`. Reverted
-  afterward; `git diff --stat` confirms the file is back to its pre-sabotage
-  state and the tests pass again.
-- Minor cosmetic nit: the second test's docstring says the halted round's
-  tool calls "execute via the normal round path (not the final-directive
-  coercion)" — tracing the code, they actually go through the *same*
-  final-directive-coercion branch (`stopped_by_stop_when` → `resolvable_pending`
-  execute → `tool_choice: "none"` follow-up), which is also what upstream does
-  (`model-result.ts:3205+`). The assertions themselves (text output, request
-  count) are correct; only the prose comment is a little misleading. Not a
-  behavioral gap.
+"TS" is upstream's real source run under bun against a mock HTTP client. "Python" is the port run through
+`openrouter.OpenRouter` and `httpx.MockTransport` with the same payloads.
 
-## Finding 2 (prior FAIL #2) — MCP tool-branding surface: FIXED, verified
+### Medium — causes the FAIL
 
-- `tool.py:57-64` — `mark_mcp()` returns `{**tool_to_mark, "_mcp": True}`, a
-  new dict; the underlying `"function"` value is not copied (shallow), same
-  as upstream's `{...toolToMark, _mcp: true}`. Confirmed non-mutating via
-  `tests/unit/test_mcp_tool_branding.py::test_mark_mcp_is_non_mutating_and_is_mcp_tool_detects_the_brand`
-  (`base is not branded`, `branded["function"] is base["function"]`).
-- `tool_types.py:264-270` — `McpBranded` alias and `is_mcp_tool()` structural
-  check (`tool.get("_mcp") is True`), matching upstream's `isMcpTool`.
-- `tool_executor.py` — `source = "mcp" if is_mcp_tool(tool) else "client"` is
-  computed and threaded through all three execute paths
-  (`execute_regular_tool`, `execute_generator_tool`, `execute_hitl_tool`,
-  lines 62/86/151) and returned in every result dict (success and error
-  branches).
-- `model_result.py:825, 852` — the `tool.result` / `tool_result` stream event
-  carries `"source"`, preferring the executor-computed `result.get("source", ...)`
-  and falling back to `is_mcp_tool(tool)` for the parse-error path where no
-  executor result exists.
-- `test_mcp_tool_branding.py::test_mcp_branded_tool_result_carries_source_mcp_in_tool_result_event`
-  and `test_regular_client_tool_result_carries_source_client` both drive
-  `call_model(...)` end-to-end through a mocked Responses API and assert
-  `source` on the actual `tool_result` event from `get_tool_stream()` — this
-  is genuine parity coverage, not a unit-level stub check.
+**1. Resuming a HITL tool validates context that upstream never looks at.**
+- Python: `src/tool_executor.py:488` builds the context for every HITL output, before checking for a hook.
+- Upstream: `up/lib/tool-executor.ts:1126` builds it inside `invokeOnResponseReceived`, which runs only when
+  the tool has `onResponseReceived`.
+- Confirmed by running both. The tool has no `on_response_received`, pauses, and is resumed by
+  `function_call_output`:
 
-## Finding 3 (prior FAIL #3) — Over-exported hook internals: FIXED, verified
+| Context on the resume request | TS | Python |
+|---|---|---|
+| tool needs `key`; `context={}` | `"done"` | `get_text()` raises `ValidationError`, no request sent |
+| tool needs `key`; `context={"other": {...}}` | `"done"` | same error |
+| tool has no context schema; `shared_context_schema` has a required field; `context={}` | `"done"` | same error |
+| no `context` option, or a valid one | `"done"` | `"done"` |
 
-- `src/openrouter_agent/__init__.py` — grepped the import block and `__all__`:
-  `BUILT_IN_HOOKS`, `BUILT_IN_HOOK_NAMES`, `matches_tool`, `resolve_hooks`,
-  `execute_handler_chain` appear nowhere in either.
-- No wildcard (`import *`) re-export exists anywhere in `__init__.py` that
-  could smuggle these back in. `resolve_hooks` is used internally by
-  `call_model.py` via `from .hooks_resolve import resolve_hooks` but is never
-  re-exported from the package `__init__`.
-- `.upstreamer/scripts/verify.sh`'s `REQUIRED_SYMBOLS` list was inspected —
-  it does not reference any of the five removed names, so the mechanical
-  verifier's required-symbol check is unaffected by the removal.
-- This matches upstream's own `index.ts`, which explicitly documents (in a
-  code comment added in this exact delta) that `matchesTool`, `resolveHooks`,
-  `BUILT_IN_HOOKS`, and raw schema objects are deliberately not exported.
+- With `on_response_received`, both raise, so only tools without the hook differ.
+- Fix: move the `ctx = ...` line to just before the `try` that calls the hook. Add a test for the first and
+  third rows; no current test fails with or without the change.
 
-## Finding 4 (prior FAIL #4) — Thin hook test coverage: FIXED, verified
+### Low — undocumented behavior differences
 
-Read all four new tests in `tests/unit/test_model_result_hooks.py` in full:
+**2. `get_context_updates()` runs tools when there is no context.**
+- Python: `src/model_result.py:2779` starts the run before checking for a store. Upstream:
+  `up/lib/model-result.ts:7744` returns first.
+- Confirmed: on an approval resume without `context`, Python went on to execute the next tool call and send
+  another request. TS stopped after the resume request.
+- Fix: check the store before `_ensure_run()`. Also verified on the scratch copy.
 
-- `test_user_prompt_submit_can_reject_a_string_prompt` — asserts the raised
-  `ValueError` message and, critically, `len(client.beta.responses.requests) == 0`,
-  proving the model was never called after rejection (not just that an
-  exception was raised somewhere).
-- `test_user_prompt_submit_can_mutate_a_string_prompt` — asserts the
-  *actually-sent* request's `input[0]["content"]` contains the mutated text,
-  reading `client.beta.responses.requests[0]`, i.e., proving the mutation
-  reached the wire request, not just the hook's return value.
-- `test_user_prompt_submit_mutates_last_user_message_in_array_input` — same,
-  for array-shaped `input`, asserting `sent_input[-1]["content"]`.
-- `test_pre_tool_use_mutated_input_actually_reaches_tool_execute` — the tool's
-  `execute` callback records its received `params` into a list; the test
-  asserts the *tool implementation actually observed* the hook's
-  `mutated_input`. I traced the plumbing: `HookEntry` mutation config
-  (`hooks_types.py:117`, `mutations={"mutated_input": "tool_input"}`) maps the
-  hook's `mutated_input` return key onto `final_payload["tool_input"]`, which
-  `model_result.py:492-493` reads via `pre.final_payload.get("tool_input")`
-  and substitutes into `effective_call.arguments` before `execute_tool()` is
-  called. This is a genuine end-to-end proof, not an API-surface check.
+**3. An empty response raises in the streaming getters of a run without tools.**
+- Python: `src/model_result.py:2375`, surfaced at `:2590`. Upstream: `up/lib/model-result.ts:7265` and the
+  other tool-less getters do not validate.
+- Confirmed with a completed response whose `output` is `[]`: `get_text_stream()` and `get_items_stream()`
+  raise "Invalid final response" and `SessionEnd` has reason `error`. TS ends quietly with `complete`.
+  `get_text()` and `get_new_messages_stream()` raise in both.
+- The changelog covers failed and truncated streams only. Fix: extend that note, or skip the check.
 
-All four exercise actual behavior with concrete, falsifiable assertions
-(request contents, request counts, executed-tool arguments) — not "call and
-check nothing crashed."
+**4. State getters raise after a failed run that was resumed from a pause.**
+- Python: `src/model_result.py:2806-2817`. Upstream: `up/lib/model-result.ts:7913`, `:7932`, `:7955` skip
+  the run whenever it was resumed from an approval or HITL pause.
+- Confirmed: after `get_text()` failed on such a run, `get_state()` returns the state in TS and re-raises
+  the run's error in Python. `get_pending_tool_calls()` and `get_doom_loop_verdict()` use the same helper.
+- Fix: return early for a resumed run even when the run task exists, or document it.
 
-## Full battery re-run
+**5. `to_model_output` gets different input when a hook changed it and the turn pauses for approval.**
+- Python: `src/model_result.py:1438` passes the changed input, which is what `execute` received. Upstream:
+  `up/lib/model-result.ts:3253` passes the model's original input.
+- Confirmed: output `v15:5` in Python, `v15:6` in TS. Python looks more correct. Fix: a compatibility note.
 
-- `bash .upstreamer/scripts/verify.sh` → `PASS: 0 failures` (uv sync, ruff
-  check, ruff format, mypy, pytest tests/unit, all 31 required public-API
-  symbols present, version `0.8.0` matches upstream `package.json`, no
-  leaked TS artifacts, all repo-owned files present).
-- `uv run pytest tests/unit tests/e2e -q` → `102 passed` (e2e tests skip
-  cleanly without `OPENROUTER_API_KEY`, per contract).
+**6. Smaller undocumented differences.** One compatibility note would cover them.
+- A `run` tool whose context fails its schema fires `PostToolUseFailure` in Python but not in TS
+  (`up/lib/tool-executor.ts:793` is outside the `try`). `execute` and HITL tools fire it in both. The
+  changelog lists the behavior as a fix without saying that it differs from TS.
+- A second approval pause replaces old unsent results. TS keeps them when the new pause has none
+  (`up/lib/model-result.ts:3564`; Python `src/model_result.py:1392`), so stale outputs can be sent later.
+- TS emits `tool.result` twice for a `task` tool call; Python emits it once.
+- Stub outputs on the final turn carry an `id` in Python and none in TS.
+- Events of parallel tools interleave differently. Each call's own order is the same.
 
-## Broader sweep beyond the four claimed fixes
+### Tests
 
-Re-read the full upstream delta file list
-(`git -C tmp/upstreamer/upstream diff --name-status adc7939..680bceb -- packages/agent/`)
-and spot-checked every source file not already covered above:
+**7. Some behavior is not pinned.** These edits to a scratch copy passed the whole suite:
+- `on_run_end: "cancel"` treated as `drain`. The suite took 64 s instead of 5 s, but the test still passed,
+  because the drain also cancels when it times out. Assert that the run returns promptly.
+- Not dropping settled results in `detach` mode.
+- Keeping a `models` fallback list when an escalation swaps the model.
+- Not resetting the text streak after a background result is delivered.
+- Agent progress logs using only the first message's text (`src/agent_tool.py:154`).
 
-- **`conversation-state.ts` (versioned serialization, upstream #66)** — fully
-  present and correct in `conversation_state.py`: `CONVERSATION_STATE_VERSION`,
-  `InvalidStateError`, `UnsupportedStateVersionError`,
-  `serialize_conversation_state` / `deserialize_conversation_state` with the
-  same version-check-before-structural-validation ordering, same required
-  fields (`id`, `messages`, `status`), same "absence of `version` means v1"
-  policy. Covered by `tests/unit/test_conversation_state_serialization.py`.
-- **`call-model.ts` / `async-params.ts`** — `strict_final_response` and
-  `hooks` (via `resolve_hooks`) are both threaded through `call_model.py` and
-  `async_params.py`'s reserved-key list, matching upstream's added fields.
-- **`tool.ts` / `tool-types.ts` (the other ~85% of their diffs)** — almost
-  entirely TypeScript generic-variance engineering (`TContext` → `TCtx` /
-  `ContextFromSchema`, `bivarianceHack` method-syntax tricks so concretely
-  typed tools stay assignable to the wide `Tool` union). Zero runtime
-  behavior attached; correctly not chased in Python per Idiomatic Divergence
-  #4 ("Typing is looser... do not contort the runtime to chase a type-level
-  feature").
-- **`reusable-stream.ts`** — adds a `get isComplete()` getter. Not part of
-  the Required Public API list and not load-bearing (it's a cache-hit
-  optimization signal); not found ported 1:1 in `reusable_stream.py`, but
-  this is pre-existing from before this delta's scope and cosmetic (no
-  behavioral test depends on it upstream either).
-- **`tool-orchestrator.ts` (`executeToolLoop`)** — upstream added a `source`
-  field here too, but this function is dead code in upstream itself: it is
-  not exported from `index.ts` and not imported by any other upstream
-  source file (only mentioned in a code *comment* in one test). The port's
-  `tool_orchestrator.py` has always been (since the original 0.7.2 port, not
-  this delta) a thin re-export shim (`ModelResult`, `execute_tool`,
-  `partition_tool_calls`) rather than a translation of `executeToolLoop`, so
-  there's no `source`-field gap to fix — the shim never had the field to
-  begin with, and the real tool-execution path (`model_result.py` +
-  `tool_executor.py`) does have `source` correctly threaded (see Finding 2).
-  Not a new gap; pre-existing and inconsequential since the dead code isn't
-  reachable either upstream or downstream.
-- **Hooks system files** (`hooks-emit.ts`, `hooks-manager.ts`,
-  `hooks-matchers.ts`, `hooks-resolve.ts`, `hooks-schemas.ts`,
-  `hooks-types.ts`) — all six have Python counterparts
-  (`hooks_emit.py`, `hooks_manager.py`, `hooks_matchers.py`,
-  `hooks_resolve.py`, `hooks_schemas.py`, `hooks_types.py`). Spot-checked
-  `hooks_matchers.py` against `hooks-matchers.ts` line by line: `None`/wildcard,
-  exact string, compiled regex, and predicate-callable branches all match
-  (Python's `re.Pattern` has no `lastIndex`-style statefulness, so the
-  upstream comment about resetting `RegExp.lastIndex` has no Python
-  equivalent bug to guard against — correctly omitted, not a gap).
-  Session-id-per-emit threading (`hooks_manager.py:51-60`) is present and
-  tested (`test_hooks_manager.py::test_session_id_threads_per_emit_for_shared_manager`).
-- **SessionEnd/drain on no-tools error paths** — behaviorally verified via a
-  throwaway script: a transport that raises on `send_async` for a *no-tools*
-  `call_model` still fires `SessionStart` then `SessionEnd` with
-  `reason: "error"` before the exception propagates (the `try/except/finally`
-  wrapping the entire `_run()` body guarantees this uniformly for tool and
-  no-tool paths alike). This is correct but has no dedicated committed test
-  pinning it — a pre-existing coverage gap, not a regression from this delta.
-- **"Tool executes exactly once per round" regression** (upstream's
-  `tool-execution-once.test.ts`, guarding against a historical bug where
-  `handleApprovalCheck` pre-executed auto-approve tools and the main loop
-  re-executed them) — verified behaviorally via a throwaway script with a
-  mixed auto-tool + approval-gated-tool round and a `PermissionRequest`
-  `"allow"` decision: each tool's `execute` fired exactly once. Correct, but
-  there's no dedicated Python test file pinning this specific historical
-  regression by name — again a coverage gap, not a behavioral gap.
-- **Approval/HITL resume ordering** (`function_call` before
-  `function_call_output`) — already covered by pre-existing
-  `test_parity_requirements.py::test_approval_pause_persists_tool_call_turn_and_resume_orders_output_after_call`
-  and `test_hitl_pause_persists_tool_call_turn_and_resume_orders_output_after_call`,
-  and by the new `test_manual_tool_pending_state.py::test_mixed_auto_and_manual_round_persists_auto_output_and_pauses_manual`
-  for the specific "auto output recorded before the pause" mixed-round case
-  this delta's contract calls out. No regression found.
+## Status of the previous findings
 
-## Documentation gap (new finding, cosmetic)
+| # | Topic | Status | How checked |
+|---|---|---|---|
+| 1 | Required context field, no `context` option | Fixed as reported; finding 1 is the remaining case | Equal to TS for `execute`, `run`, HITL, and shared schemas; three mutations caught |
+| 2 | `turn_type` after client-tool and async pauses | Fixed | Equal to TS; mutation caught |
+| 3 | Text saved for an interrupted run | Fixed | Code read; mutation caught. The `agent_tool.py` use is untested |
+| 4 | Unretrieved failure in `get_context_updates()` | Fixed | Code read; mutation caught |
+| 5 | Small differences | Documented | Changelog covers string input, encrypted reasoning, duplicate task IDs, and failed streams |
+| 6 | Missing type exports | Fixed | Every name in `index.ts` resolves from the package root except `HooksManagerOptions`, which is documented |
 
-`upstreamer-changelog.md` was not updated for this 0.7.2 → 0.8.0 sync. It
-still reads "Latest Sync ... against the current `@openrouter/agent` 0.7.2
-surface" and has no entry for the hooks system (upstream #7/#67, explicitly
-called "the 0.8.0 headline" in the contract), MCP tool branding, versioned
-conversation-state serialization (upstream #66), the `allow_final_response`
-default-on `tool_choice: "none"` behavior change (upstream #68), or
-`awaiting_client_tools` (upstream #64) — all of which *are* correctly
-reflected in `README.md` (diff confirms new "Lifecycle Hooks" section,
-updated Stop Conditions section, and a new manual-tools paragraph). The
-contract's Output Shape section lists `upstreamer-changelog.md` alongside
-`README.md` as this repo's own product surface / user-facing port notes;
-leaving it stale after a headline feature release is a real (if purely
-documentation-level) gap. Does not affect behavior, the public API, or any
-Required Quality in eval.md — hence a warning, not a blocker.
+I found no regression from these fixes.
 
-## Idiomatic Divergences section check
+## MCP scope
 
-The Stop-hook zero-cost-retry semantics are not a divergence — the port now
-matches upstream's exact `runStopHook`/`shouldStopExecution` loop structure
-(see Finding 1), so nothing needs to be added to
-`.upstreamer/upstreamer.md`'s Idiomatic Divergences section for it. No other
-undocumented divergence was found in this sweep; the existing six divergences
-(Pydantic v2, async-first, generator tools, looser typing, Python-native
-cancellation, structural protocols for `BeforeCreateRequestContext`) still
-accurately describe the only permanent deltas from upstream.
+Upstream moved its MCP code from `packages/mcp/` into `packages/agent/src/mcp/` and publishes it as
+`@openrouter/agent/mcp`. The contract excludes `packages/mcp/` by path and includes `packages/agent/`, so by
+its letter the new path is in scope. By its intent it is not: the contract says adding MCP is a deliberate
+contract change. I treated it as excluded and did not count it. The changelog discloses it.
 
-## Summary
+A human should amend `.upstreamer/upstreamer.md`. Either exclude `packages/agent/src/mcp/`,
+`tests/unit/mcp/`, and `tests/e2e/mcp/` by name, or plan the port as separate work with its own dependency
+decision. Until then, "1.3.2" means "1.3.2 without `/mcp`".
 
-- Public API completeness: PASS (31/31 required symbols, plus the full
-  hooks/MCP-branding/versioned-state surface added in this delta).
-- Version honesty: PASS (`0.8.0` == upstream `package.json` at target commit).
-- Load-bearing loop: PASS, including the fixed Stop-hook zero-cost retry.
-- Streaming / State / Approval-HITL ordering / Hooks / Compatibility helpers:
-  PASS, no regressions found beyond the four already-fixed items.
-- Repo-owned files: PASS (LICENSE, README.md, pyproject.toml, scripts/upstream
-  all present and not clobbered).
-- Warnings: `upstreamer-changelog.md` stale (documentation only); a few
-  historical-regression behaviors (SessionEnd-on-error, exactly-once tool
-  execution) are behaviorally correct but lack dedicated pinning tests; one
-  test docstring (`test_stop_hook_force_resume_then_falls_through_to_normal_tool_round`)
-  slightly mischaracterizes which code path runs, though its assertions are
-  correct; `reusable_stream.py` lacks upstream's new `is_complete` property
-  (non-load-bearing).
+## Checks done
 
-**Verdict: PASS WITH WARNINGS.** All three prior FAIL findings are
-substantively and verifiably fixed — not just superficially patched. The
-remaining items are documentation or coverage nits with no behavioral impact.
+- `verify.sh`, run once: 0 failures. Version 1.3.2 matches and the tree is level with the release tag.
+- The CI coverage floor is still 83, and the port now also measures `tool_orchestrator.py`. `.github/`,
+  `LICENSE`, the package name, and the `openrouter` pin are untouched.
+- Read in full: `model_result.py`, `tool_context.py`, `call_model.py`, `tool.py`, and
+  `resume_tool_results.py`; nearly all of upstream's `model-result.ts`. Read in part: both tool executors,
+  `tool-context.ts`, and `agent_tool.py`.
+- Not re-read: compatibility modules, doom-loop internals, tool sets, the orchestrator, and the stream
+  transformers. The last pass checked them, and their files have not changed since. Live e2e was not run.
+
+Side-by-side runs, about 5,000 generated scenarios of one to four `call_model` calls sharing one state:
+- About 3,000 for the general loop, 1,500 with doom loop, and 600 with background and deferred tools.
+- They mixed tool kinds, approvals, hooks (block, mutate, deny, force-resume, throw), stop conditions,
+  `allow_final_response`, forced tool choice, contexts, bad JSON, failed requests, empty and incomplete
+  responses, approve and reject decisions, client outputs, and `resume_tool_results`, streamed and not.
+- Compared request bodies, hook payloads and order, tool executions, getter results, saved state, usage, and
+  task lists. Order inside a round with parallel tools was compared as a set.
+- Remaining differences are the findings above, documented divergences, or timing between parallel tasks.
+- Separately: agent tools (success, failure, child pause, cancel, timeout, steering, bad spec) and aborts
+  (before the run, during a tool, during a request) matched TS. `cancel()` differs as documented.
+
+Mutation check: 18 edits; the unmodified copy passed. 12 were caught. Of the 6 that survived, 5 are listed in
+finding 7, and the sixth is the fix for finding 1.
+
+## Test quality
+
+The tests I read assert exact values, request counts, and execution counts. A search found no `len(x) > 0`
+or vacuous conditional assertions. Five test files still define their own fake client or `send_async`:
+`test_agent_tool.py`, `test_task_tool_integration.py`, `test_manual_tool_pending_state.py`,
+`test_model_result_hooks.py`, and `test_parity_requirements.py`. I did not check each one; this is minor.
+
+## Test files without a counterpart
+
+- `tests/unit/*.test.ts` and `src/lib/*.test.ts`: none missing.
+- `tests/unit/mcp/` (17 files, see MCP scope): `annotations`, `build-tools`, `cache`, `call-tool-shape`,
+  `create-mcp-tools`, `elicitation`, `json-schema-to-zod`, `list-tools-pagination`, `loop-key`,
+  `mcp-connection`, `mcp-sdk`, `protocol-era`, `rehydrate`, `resource-tools`, `result-mapper`, `version`,
+  `wire-input-schema`. They protect MCP connection, caching, and wrapping.
+- `tests/unit/*.test-d.ts` (13 files): compile-time types, covered by divergence 4. Warning only.
+- `tests/e2e/`: `call-model`, `call-model-state`, `call-model-tools`, `cancellation`,
+  `multi-turn-tool-state`, and `mcp/mcp-tools`, against one Python live file. Warning only.
+
+## Divergences
+
+Documented and accepted: Pydantic for Zod; final yield as a generator's result; looser typing;
+`CancelSignal`; `cancel()` raising `CancelledError`; user-agent token; `loop_key` returning `None`; refusing
+repeated `call_id`s; extra events in `get_tool_stream` and tool-less runs; content from unstreamed responses;
+`requires_approval()` running the loop; `code` on timeouts; string `error` in `PostToolUseFailure`;
+`tool_calls` in `to_chat_message`; unknown blocks and items kept by the Claude helpers; string input sent as
+a list; failed and truncated streams raising; unknown top-level state fields dropped; camelCase in
+model-facing JSON; `HooksManagerOptions`; no MCP client.
+
+Undocumented: findings 1-6.
+
+## Test parity table
+
+Test functions per file, before parametrization. Lower Python counts are often parametrized cases or cases
+held in a sibling file; I did not match them case by case.
+
+| Upstream file | Upstream | Python (`test_*.py`) |
+|---|---|---|
+| `agent-tool` | 9 | 9 |
+| `allow-final-response` | 9 | 8 |
+| `anthropic-compat` | 21 | 18 |
+| `approval-gate-regressions` | 43 | 39 |
+| `assistant-message-images` | 5 | 4 |
+| `async-tool-background` | 11 | 11 |
+| `async-tool-deferred` | 23 | 23 |
+| `async-tool-registry` | 5 | 5 |
+| `build-tool-call-stream` | 5 | 6 |
+| `call-model-active-tools` | 9 | 9 |
+| `chat-compat` | 22 | 19 |
+| `claude-type-guards` | 14 | 8 |
+| `conversation-state` | 42 | 26 |
+| `conversation-state-serialization` | 7 | 9 |
+| `create-tool` | 13 | 13 |
+| `doom-loop` | 66 | 84 |
+| `doom-loop-escalation` | 16 | 16 |
+| `doom-loop-fanout` | 27 | 29 |
+| `doom-loop-integration` | 21 | 20 |
+| `doom-loop-public-api` | 6 | 6 |
+| `doom-loop-remediation` | 21 | 21 |
+| `duplicate-tool-names` | 2 | 3 |
+| `final-response-validation` | 17 | 6 |
+| `get-items-stream-manual-tools` | 1 | 1 |
+| `get-usage` | 13 | 11 |
+| `hitl-tool` | 39 | 35 |
+| `hooks-contract-fixes` | 16 | 11 |
+| `hooks-emit` | 17 | 14 |
+| `hooks-emit-adversarial` | 25 | 18 |
+| `hooks-manager` | 24 | 13 |
+| `hooks-manager-adversarial` | 19 | 19 |
+| `hooks-matchers` | 4 | 5 |
+| `hooks-matchers-adversarial` | 13 | 3 |
+| `hooks-post-model-call` | 9 | 9 |
+| `hooks-resolve` | 5 | 5 |
+| `hooks-resolve-adversarial` | 13 | 5 |
+| `hooks-session-lifecycle` | 11 | 10 |
+| `hooks-types-adversarial` | 19 | 3 |
+| `hooks-void-schema` | 4 | 3 |
+| `manual-tool-calls-adversarial` | 14 | 13 |
+| `manual-tool-pending-state` | 8 | 6 |
+| `manual-tool-wire-schema` | 4 | 5 |
+| `max-output-tokens-truncation` | 3 | 2 |
+| `mixed-manual-tool-round` | 2 | 2 |
+| `model-result-hooks` | 27 | 37 |
+| `model-result-replay-compaction` | 6 | 6 |
+| `model-result-stream-detection` | 2 | 2 |
+| `next-turn-params` (two files) | 22 | 21 |
+| `next-turn-tool-choice-loop` | 7 | 5 |
+| `non-completed-response-tool-calls` | 8 | 7 |
+| `openrouter` | 16 | 10 |
+| `package-boundaries` | 1 | 1 |
+| `replay-buffer-compaction` | 7 | 7 |
+| `resume-string-input` | 2 | 2 |
+| `reusable-stream` | 7 | 15 |
+| `run-cancellation` | 7 | 9 |
+| `schema-sanitization` | 9 | 8 |
+| `server-tool` | 16 | 12 |
+| `shared-context` | 16 | 15 |
+| `startup-import-closure` | 1 | 1 |
+| `steering` | 4 | 4 |
+| `stop-conditions` | 20 | 11 |
+| `stop-when-before-approval` | 2 | 2 |
+| `task-tool-actions` | 11 | 10 |
+| `task-tool-integration` | 7 | 7 |
+| `to-model-output-parity` | 2 | 5 |
+| `tool-cancellation` | 14 | 14 |
+| `tool-check` | 13 | 13 |
+| `tool-choice-relaxation` | 11 | 5 |
+| `tool-context` | 42 | 40 |
+| `tool-event-broadcaster` | 19 | 23 |
+| `tool-execution-once` | 4 | 4 |
+| `tool-executor-return` | 5 | 5 |
+| `tool-name-events` | 5 | 5 |
+| `tool-orchestrator` | 22 | 22 |
+| `tool-set` | 57 | 57 |
+| `tool-terminal-empty-final` | 8 | 8 |
+| `tool-type-compat` | 18 | 16 |
+| `turn-context` | 7 | 9 |
+| `turn-end-race-condition` | 3 | 4 |
+| `user-agent` | 1 | 6 |
+| `user-input-persistence` | 7 | 4 |
+
+# Bankruptcy record (added by the port run, not by the evaluator)
+
+The eval still failed after three focused fix attempts, so `state.yaml` was **not** advanced. It stays at
+`680bceb4598f228d3e2ec58e2416e4335cdff059`. The working tree is exactly what the evaluation above graded; no
+fix was applied after it.
+
+## Attempts
+
+| Eval | Result | Fix attempt that followed |
+|---|---|---|
+| 1 | FAIL, 12 findings | Getters no longer execute tools or cancel each other; cumulative item streams with type scope; Claude citations and search calls; `advisor: {}`; one request resolution on resume; tolerant state loading; header merge |
+| 2 | FAIL, 8 findings plus one partly open | SDK `UNSET` values treated as missing (runs without `usage.cost` crashed); hooks see context failures; paused HITL calls in the message stream; caller's signal reaches detached tasks; `get_text()`; state `version` checks; tests through the real SDK over a mock transport |
+| 3 | FAIL, 6 findings | Tools with a required context run without a `context` option; `turn_type`; interrupted text; unretrieved-exception log; missing type exports; compatibility notes |
+| 4 | FAIL, 7 findings (above) | None: the limit of three attempts was reached |
+
+## Remaining blocker
+
+Finding 1. In `apply_on_response_received_hooks` (`src/openrouter_agent/tool_executor.py:488`) the tool context
+is built, and so validated, before the check for an `on_response_received` hook, and outside any `try`. A HITL
+tool without that hook, resumed with a `context` that does not satisfy its schema, raises before any request.
+
+## Recommended human action
+
+1. Move the `ctx = build_tool_execute_context(...)` line to just before the `try` that calls the hook, and add a
+   test that resumes such a tool with an invalid `context`. The evaluator tried this on a scratch copy: all 1464
+   unit tests passed and the affected scenarios matched TypeScript.
+2. Fix or document findings 2 to 6, and tighten the tests in finding 7 (first `on_run_end: "cancel"`).
+3. Amend `.upstreamer/upstreamer.md` to say whether `packages/agent/src/mcp/` is excluded.
+4. Re-run `scripts/upstream`. State is unchanged, so it retries this same delta on top of the ported tree.

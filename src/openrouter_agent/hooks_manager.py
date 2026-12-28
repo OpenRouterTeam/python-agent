@@ -189,10 +189,11 @@ class HooksManager:
             current = self._entries.get(hook_name)
             if not current:
                 return
-            try:
-                current.remove(entry)
-            except ValueError:
-                pass
+            # By identity: an equal entry registered separately must survive.
+            for index, candidate in enumerate(current):
+                if candidate is entry:
+                    del current[index]
+                    return
 
         return _unsubscribe
 

@@ -152,42 +152,39 @@ async def test_pre_tool_use_invalid_mutation_fails_validation_without_executing(
     assert len(failures) == 1
 
 
-async def test_pre_tool_use_approval_path_sees_schema_defaults_and_blocks() -> None:
+async def test_pre_tool_use_runs_after_approval_and_can_still_block() -> None:
+    """The human decision comes first; PreToolUse then guards the approved call on resume."""
     client = QueuedClient([tool_call_response("r1", name="deploy", arguments="{}"), text_response("r2", "blocked")])
     hooks = HooksManager()
+    state = MemoryStateAccessor()
     seen_inputs: List[Dict[str, Any]] = []
-    executed = False
+    executed: List[Any] = []
 
     def guard(payload: Dict[str, Any], ctx: Any) -> Any:
         seen_inputs.append(payload["tool_input"])
-        if payload["tool_input"].get("dangerous") is True:
-            return {"block": "blocked before approval"}
-        return None
-
-    def run_deploy(params: DeployArgs, ctx: Any) -> Dict[str, Any]:
-        nonlocal executed
-        executed = True
-        return {"ok": True}
+        return {"block": "blocked after approval"} if payload["tool_input"].get("dangerous") is True else None
 
     hooks.on(HookName.PreToolUse.value, HookEntry(handler=guard))
     deploy = tool(
         name="deploy",
         input_schema=DeployArgs,
         output_schema=dict,
-        execute=run_deploy,
+        execute=lambda params, ctx: executed.append(params),
         require_approval=True,
     )
+    request: Dict[str, Any] = {"model": "test-model", "tools": [deploy], "hooks": hooks, "state": state}
 
-    result = call_model(
-        client,
-        {"model": "test-model", "input": "ship", "tools": [deploy], "hooks": hooks, "state": MemoryStateAccessor()},
-    )
-    text = await result.get_text()
+    paused = call_model(client, {**request, "input": "ship"})
+    assert await paused.requires_approval() is True
+    assert seen_inputs == []
 
-    assert text == "blocked"
+    pending = await paused.get_pending_tool_calls()
+    resumed = call_model(client, {**request, "input": [], "approve_tool_calls": [pending[0].id]})
+    assert await resumed.get_text() == "blocked"
     assert seen_inputs == [{"target": "prod", "dangerous": True}]
-    assert executed is False
-    assert await result.requires_approval() is False
+    assert executed == []
+    output = client.requests[1]["input"][-1]
+    assert output["output"] == '{"error":"blocked after approval"}'
 
 
 # ---------------------------------------------------------------------------

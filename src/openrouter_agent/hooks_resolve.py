@@ -21,7 +21,8 @@ def resolve_hooks(hooks: Optional[Union[InlineHookConfig, HooksManager]]) -> Opt
     inline config only supports built-in hooks, custom hooks must be
     registered through a `HooksManager` instance via `on()`.
     """
-    if not hooks:
+    # `{}` is a config without handlers, not "no hooks".
+    if not hooks and not isinstance(hooks, dict):
         return None
 
     if isinstance(hooks, HooksManager):
@@ -29,7 +30,7 @@ def resolve_hooks(hooks: Optional[Union[InlineHookConfig, HooksManager]]) -> Opt
 
     manager = HooksManager()
     for hook_name, entries in hooks.items():
-        if not entries:
+        if not isinstance(entries, (list, tuple)):
             continue
         if hook_name not in BUILT_IN_HOOK_NAMES:
             import warnings

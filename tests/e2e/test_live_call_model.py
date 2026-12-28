@@ -12,8 +12,10 @@ never model quality, so prompts pin outputs as hard as possible.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 from typing import Any, Dict, List
 
 import pytest
@@ -83,10 +85,6 @@ async def test_live_tool_loop_executes_and_feeds_result_back() -> None:
             "model": MODEL,
             "input": "What is the secret code? Use the get_secret tool, then repeat the code back verbatim.",
             "tools": [secret_tool],
-            # No tool_choice="required" here: it persists across follow-up
-            # turns (matching upstream), which forces tool calls forever and
-            # trips the 20-turn safety limit. The approval tests can use it
-            # because they pause after the first turn.
         },
     )
     text = await result.get_text()
@@ -285,3 +283,52 @@ async def test_live_state_serialization_round_trip_resumes() -> None:
     assert executed == [1]
     assert restored.current is not None
     assert restored.current.status == "complete"
+
+
+async def test_live_abort_kills_an_in_flight_generation() -> None:
+    """Aborting `signal` ends a live request with the abort reason, well before it would finish."""
+    from openrouter_agent import CancelSignal, call_model
+
+    signal = CancelSignal()
+    result = call_model(
+        _client(),
+        {
+            "model": MODEL,
+            "input": "Write a 3000 word essay about the history of the printing press.",
+            "signal": signal,
+        },
+    )
+    asyncio.get_running_loop().call_later(1.5, signal.abort, RuntimeError("caller gave up"))
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="caller gave up"):
+        await result.get_text()
+    assert time.monotonic() - started < 15
+
+
+async def test_live_background_tool_result_reaches_the_final_answer() -> None:
+    """A background tool outlives its round; the run drains it and the model uses the result."""
+    from openrouter_agent import call_model, tool
+
+    async def render(params: Any, ctx: Any) -> Dict[str, Any]:
+        await asyncio.sleep(2)
+        return {"code": "MANGO-17"}
+
+    render_tool = tool(
+        name="render",
+        description="Starts a render job. Its result contains the render code.",
+        input_schema=dict,
+        output_schema=dict,
+        lifecycle="background",
+        grace_ms=0,
+        run=render,
+    )
+    result = call_model(
+        _client(),
+        {
+            "model": MODEL,
+            "input": "Start a render once, then tell me the render code verbatim when it is delivered.",
+            "tools": [render_tool],
+        },
+    )
+    assert "MANGO-17" in await result.get_text()
+    assert "completed" in [task.status for task in result.get_async_tasks()]

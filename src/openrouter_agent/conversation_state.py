@@ -5,21 +5,24 @@ import json
 import time
 import uuid
 from dataclasses import replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar, cast
 
 from pydantic import BaseModel
 
-from ._utils import dump, json_dumps, maybe_await, validate_schema
+from ._utils import dump, get_field, json_dumps, maybe_await, validate_schema
 from .tool_types import (
     ConversationState,
     ParsedToolCall,
     PartialResponse,
+    PendingAsyncTool,
     Tool,
     UnsentToolResult,
     get_tool_function,
     is_client_tool,
 )
 from .turn_context import normalize_input_to_array
+
+_T = TypeVar("_T")
 
 #: Currently supported ConversationState serialization version.
 CONVERSATION_STATE_VERSION = 1
@@ -29,7 +32,7 @@ class UnsupportedStateVersionError(Exception):
     """Raised by `deserialize_conversation_state` when a state blob's
     `version` is not supported by this SDK build."""
 
-    def __init__(self, found: int, supported: Sequence[int] = (CONVERSATION_STATE_VERSION,)) -> None:
+    def __init__(self, found: float, supported: Sequence[int] = (CONVERSATION_STATE_VERSION,)) -> None:
         supported_list = list(supported)
         super().__init__(
             f"Unsupported ConversationState version {found}; supported version(s): "
@@ -107,6 +110,23 @@ def serialize_conversation_state(state: ConversationState) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=dump)
 
 
+def _restore_items(cls: Type[_T], parsed: Mapping[str, Any], field: str) -> Optional[List[_T]]:
+    """Rebuild a list of saved records. Unknown keys are ignored: later releases add fields
+    within one state version."""
+    raw = parsed.get(field)
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise InvalidStateError(
+            f'ConversationState invalid field "{field}" (expected array of objects, got {_describe_type(raw)})'
+        )
+    known = {f.name for f in dataclasses.fields(cast(Any, cls))}
+    try:
+        return [cls(**{key: value for key, value in item.items() if key in known}) for item in raw]
+    except TypeError as error:
+        raise InvalidStateError(f'ConversationState invalid field "{field}": {error}') from error
+
+
 def deserialize_conversation_state(raw_json: str) -> ConversationState:
     """Parse and validate a previously serialized `ConversationState`.
 
@@ -128,8 +148,8 @@ def deserialize_conversation_state(raw_json: str) -> ConversationState:
     # may have a different shape, and it must fail with
     # UnsupportedStateVersionError rather than a misleading InvalidStateError.
     version = parsed.get("version")
-    if version is not None and version != CONVERSATION_STATE_VERSION:
-        if not isinstance(version, int) or isinstance(version, bool):
+    if "version" in parsed and (version != CONVERSATION_STATE_VERSION or isinstance(version, bool)):
+        if not isinstance(version, (int, float)) or isinstance(version, bool):
             raise InvalidStateError(
                 f'ConversationState field "version" must be a number when present (got {_describe_type(version)})'
             )
@@ -160,17 +180,12 @@ def deserialize_conversation_state(raw_json: str) -> ConversationState:
             f"(expected number, got {_describe_type(parsed.get('updated_at'))})"
         )
 
-    pending_tool_calls = None
-    if parsed.get("pending_tool_calls") is not None:
-        pending_tool_calls = [ParsedToolCall(**item) for item in parsed["pending_tool_calls"]]
-
-    unsent_tool_results = None
-    if parsed.get("unsent_tool_results") is not None:
-        unsent_tool_results = [UnsentToolResult(**item) for item in parsed["unsent_tool_results"]]
-
     partial_response = None
-    if parsed.get("partial_response") is not None:
-        partial_response = PartialResponse(**parsed["partial_response"])
+    partial = parsed.get("partial_response")
+    if isinstance(partial, dict):
+        partial_response = PartialResponse(
+            text=partial.get("text"), tool_calls=_restore_items(ParsedToolCall, partial, "tool_calls")
+        )
 
     return ConversationState(
         id=parsed["id"],
@@ -179,11 +194,15 @@ def deserialize_conversation_state(raw_json: str) -> ConversationState:
         created_at=parsed["created_at"],
         updated_at=parsed["updated_at"],
         previous_response_id=parsed.get("previous_response_id"),
-        pending_tool_calls=pending_tool_calls,
-        unsent_tool_results=unsent_tool_results,
+        pending_tool_calls=_restore_items(ParsedToolCall, parsed, "pending_tool_calls"),
+        unsent_tool_results=_restore_items(UnsentToolResult, parsed, "unsent_tool_results"),
         partial_response=partial_response,
         interrupted_by=parsed.get("interrupted_by"),
         version=CONVERSATION_STATE_VERSION,
+        consumed_forced_tool_choice_key=parsed.get("consumed_forced_tool_choice_key"),
+        doom_loop=parsed.get("doom_loop"),
+        pending_async_tools=_restore_items(PendingAsyncTool, parsed, "pending_async_tools"),
+        settled_async_call_ids=parsed.get("settled_async_call_ids"),
     )
 
 
@@ -302,9 +321,15 @@ def unsent_results_to_api_format(results: Sequence[UnsentToolResult]) -> List[Di
 
 
 def extract_text_from_response(response: Any) -> str:
-    from .stream_transformers import extract_text_from_response as _extract
-
-    return _extract(response)
+    """The text of every message in the response. `get_text()` uses the
+    `stream_transformers` version instead, which reads only the first."""
+    return "".join(
+        str(get_field(part, "text") or "")
+        for item in get_field(response, "output") or []
+        if get_field(item, "type") == "message"
+        for part in get_field(item, "content") or []
+        if get_field(part, "type") == "output_text"
+    )
 
 
 def extract_tool_calls_from_response(response: Any) -> List[ParsedToolCall]:

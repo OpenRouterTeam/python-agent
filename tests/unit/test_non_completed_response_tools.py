@@ -139,7 +139,7 @@ async def test_incomplete_response_does_not_pause_for_approval_or_run_allow_fina
             "input": "delete 7",
             "tools": [_side_effect_tool(executed, require_approval=True)],
             "state": state,
-            "stop_when": step_count_is(1),
+            "stop_when": step_count_is(0),
             "allow_final_response": True,
         },
     )
