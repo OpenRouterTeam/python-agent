@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Callable, Mapping, Sequence
 
 from ._utils import get_field, maybe_await
@@ -59,7 +60,10 @@ def finish_reason_is(reason: str) -> Callable[[Mapping[str, Any]], bool]:
 async def is_stop_condition_met(
     stop_conditions: Sequence[Callable[[Mapping[str, Any]], Any]], steps: Sequence[Any]
 ) -> bool:
-    for condition in stop_conditions:
-        if await maybe_await(condition({"steps": steps})):
-            return True
-    return False
+    """True if any condition holds. Every condition is evaluated, concurrently, so
+    stateful conditions see each step and a failing one always propagates."""
+
+    async def evaluate(condition: Callable[[Mapping[str, Any]], Any]) -> bool:
+        return bool(await maybe_await(condition({"steps": steps})))
+
+    return any(await asyncio.gather(*(evaluate(condition) for condition in stop_conditions)))

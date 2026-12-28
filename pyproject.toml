@@ -8,7 +8,7 @@ name = "openrouter-agent-sdk"
 # says plainly which upstream version it is a port of. The verifier enforces the
 # match against upstream's package.json during a sync. See the Package Version
 # section of .upstreamer/upstreamer.md.
-version = "0.8.3"
+version = "1.3.2"
 description = "Python port of @openrouter/agent: OpenRouter tool orchestration, streaming, state, and format compatibility."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -118,7 +118,6 @@ exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "@overload"]
 # target — see the docstring in each. Excluded so they do not dilute the floor.
 omit = [
   "*/openrouter_agent/stream_type_guards.py",
-  "*/openrouter_agent/tool_orchestrator.py",
   "*/openrouter_agent/api_shape_helpers/claude_message.py",
 ]
 

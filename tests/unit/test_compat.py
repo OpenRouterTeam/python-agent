@@ -15,8 +15,10 @@ def test_chat_conversion_rounds_common_messages() -> None:
             {"role": "tool", "tool_call_id": "call_1", "content": {"ok": True}},
         ]
     )
-    assert converted[0] == {"type": "message", "role": "user", "content": "hi"}
-    assert converted[1]["type"] == "function_call_output"
+    assert converted == [
+        {"role": "user", "content": "hi"},
+        {"type": "function_call_output", "callId": "call_1", "output": '{"ok":true}'},
+    ]
     response = {"output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}]}
     assert to_chat_message(response) == {"role": "assistant", "content": "hello"}
 
@@ -33,8 +35,8 @@ def test_claude_conversion_preserves_tool_use_and_unsupported_content() -> None:
             }
         ]
     )
-    assert converted[0]["type"] == "message"
-    assert converted[1]["type"] == "function_call"
+    # Upstream emits a message's tool calls before its text.
+    assert [item.get("type", item.get("role")) for item in converted] == ["function_call", "assistant"]
 
     claude = to_claude_message(
         {"output": [{"type": "function_call", "callId": "call_1", "name": "lookup", "arguments": {"q": "x"}}]}

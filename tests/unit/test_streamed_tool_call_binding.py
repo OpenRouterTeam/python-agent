@@ -66,6 +66,7 @@ async def _run(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         result = call_model(client, {"model": "m", "input": "pay", "tools": [pay], "state": state})
         async for call in result.get_tool_calls_stream():
             shown.append((call.id, call.name, call.arguments))
+        await result.get_response()  # reading calls does not drive the run
     except ValueError as exc:
         error = exc
     pending = [(c.id, c.arguments) for c in (state.stored.pending_tool_calls or [])] if state.stored else []

@@ -7,12 +7,20 @@ from typing import Any, Callable, Dict, List
 
 from jsonschema import validators as jsonschema_validators
 from pydantic import BaseModel, TypeAdapter
+from pydantic_core import to_jsonable_python
+
+
+def _is_unset(value: Any) -> bool:
+    """The generated SDK fills omitted fields with an `UNSET` sentinel. Matched by name:
+    this module must not import the SDK."""
+    kind = type(value)
+    return kind.__name__ == "Unset" and kind.__module__.startswith("openrouter.")
 
 
 def get_field(value: Any, name: str, default: Any = None) -> Any:
-    if isinstance(value, Mapping):
-        return value.get(name, default)
-    return getattr(value, name, default)
+    """Read a mapping key or model attribute. An unset SDK field counts as missing."""
+    found = value.get(name, default) if isinstance(value, Mapping) else getattr(value, name, default)
+    return default if _is_unset(found) else found
 
 
 def set_field(value: Any, name: str, new_value: Any) -> Any:
@@ -100,8 +108,14 @@ def json_loads_maybe(value: Any) -> Any:
     return value
 
 
+def _json_default(value: Any) -> Any:
+    """Nested models dump like top-level ones; dates, UUIDs, sets, and the like as JSON values."""
+    dumped = dump(value)
+    return to_jsonable_python(value) if dumped is value else dumped
+
+
 def json_dumps(value: Any) -> str:
-    return json.dumps(dump(value), separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(dump(value), separators=(",", ":"), ensure_ascii=False, default=_json_default)
 
 
 def sanitize_json_schema(schema: Any) -> Any:

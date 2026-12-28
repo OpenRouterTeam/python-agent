@@ -35,8 +35,8 @@ async def test_conversation_state_is_immutable_and_partitions_approval() -> None
 
 def test_tool_context_local_and_shared_mutations_are_live() -> None:
     store = ToolContextStore({"lookup": {"token": "old"}, "shared": {"count": 1}})
-    lookup = tool(name="lookup", input_schema=dict, execute=lambda params, ctx: {})
-    ctx = build_tool_execute_context(lookup, {"number_of_turns": 1}, store)
+    lookup = tool(name="lookup", input_schema=dict, context_schema=dict, execute=lambda params, ctx: {})
+    ctx = build_tool_execute_context(lookup, {"number_of_turns": 1}, store, dict)
 
     ctx["set_context"]({"token": "new"})
     ctx["set_shared_context"]({"count": 2})

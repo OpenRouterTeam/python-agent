@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Union
 
-from typing_extensions import Literal, TypeAlias, TypedDict
+from typing_extensions import Literal, NotRequired, TypeAlias, TypedDict
 
 SHARED_CONTEXT_KEY = "shared"
 
@@ -26,6 +26,48 @@ class ParsedToolCall:
     arguments: Any
     # Prevent PreToolUse from running twice after an approval resume.
     pre_tool_use_applied: Optional[bool] = None
+
+
+#: A parsed call saved for approval. `pre_tool_use_applied` marks that PreToolUse
+#: already ran and `arguments` holds its effective input.
+PendingToolCall = ParsedToolCall
+
+
+@dataclass(frozen=True)
+class PendingAsyncTool:
+    """A pending or settled async task tracked on `ConversationState.pending_async_tools`."""
+
+    call_id: str
+    #: Caller-supplied for deferred tasks, generated for background/agent tasks.
+    task_id: str
+    name: str
+    mode: str  # "background" | "defer" | "agent"
+    status: str  # see `ToolTaskStatus`
+    started_at: int
+    expires_at: Optional[int] = None
+    poll_after_ms: Optional[int] = None
+    #: Left running when the run ended with `on_run_end="detach"`; never delivered.
+    orphaned: Optional[bool] = None
+    #: SHA-256 of the owning tool's name and schemas. A tool with the same name but
+    #: a different contract cannot settle this task.
+    tool_fingerprint: Optional[str] = None
+    #: `{"at": int, "text": str}`: the last log entry, shortened to about 200 chars.
+    last_log: Optional[Dict[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class DeferredHandle:
+    """Returned by `ctx["defer"](task_id)`. Returning it from `run` parks the call on
+    an external task until the tool's `resolve` / `fail` / `cancel` is called."""
+
+    task_id: str
+    poll_after_ms: Optional[int] = None
+    expires_at: Optional[int] = None
+    ack: Union[str, Dict[str, Any], None] = None
+
+
+def is_deferred_handle(value: Any) -> bool:
+    return isinstance(value, DeferredHandle)
 
 
 @dataclass(frozen=True)
@@ -59,6 +101,16 @@ class ConversationState:
     #: Optional so legacy (pre-version-field) states remain constructible;
     #: absence is treated as version 1 by `deserialize_conversation_state`.
     version: Optional[int] = None
+    #: Canonical key of the forced `tool_choice` this run already spent, so an
+    #: unchanged choice stays relaxed after a pause.
+    consumed_forced_tool_choice_key: Optional[str] = None
+    #: Doom-loop detector state (plain JSON). None when detection is off.
+    doom_loop: Optional[Dict[str, Any]] = None
+    #: Async tasks whose placeholder was sent to the model. Settled entries stay,
+    #: with a terminal status, so a replayed resolution is recognized.
+    pending_async_tools: Optional[List[PendingAsyncTool]] = None
+    #: Calls whose async result was already delivered.
+    settled_async_call_ids: Optional[List[str]] = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +140,18 @@ ToModelOutputFunction = Callable[[Dict[str, Any]], Any]
 ToolApprovalCheck = Callable[[Any, Mapping[str, Any]], Any]
 ToolHasApproval = bool
 
+#: How a `run` tool's execution relates to the tool round.
+ToolLifecycle: TypeAlias = Literal["sync", "background", "deferred"]
+#: Computes a call's doom-loop identity from its validated arguments. None exempts the call.
+ToolLoopKeyFn: TypeAlias = Callable[[Any], Any]
+#: A function, a list of field names, or `False` to exempt the tool.
+ToolLoopKey: TypeAlias = Union[ToolLoopKeyFn, Sequence[str], Literal[False]]
+#: Text or fields merged into an async tool's pending placeholder, or a function of the input.
+AsyncToolAck: TypeAlias = Union[str, Dict[str, Any], Callable[[Any], Union[str, Dict[str, Any]]]]
+#: `True`, or `{"schema": ..., "execute": fn(params, turn_context)}`. `params` come
+#: from the model: declare a schema whenever `execute` has side effects.
+ToolCheckConfig: TypeAlias = Union[Literal[True], Mapping[str, Any]]
+
 
 class ToolFunction(TypedDict, total=False):
     name: str
@@ -102,6 +166,40 @@ class ToolFunction(TypedDict, total=False):
     on_response_received: Callable[..., object]
     to_model_output: ToModelOutputFunction
     next_turn_params: Mapping[str, Callable[..., object]]
+    #: JSON Schema sent to the model instead of one generated from `input_schema`.
+    wire_input_schema: Mapping[str, Any]
+    strict: Optional[bool]
+    loop_key: ToolLoopKey
+    #: Bounds the round's wait for one execution, not the tool body.
+    timeout_ms: float
+    max_concurrency: int
+
+
+class UnifiedToolFunction(ToolFunction, total=False):
+    """A `run`-based tool. See `tool`."""
+
+    run: Callable[..., object]
+    lifecycle: ToolLifecycle
+    ack: AsyncToolAck
+    grace_ms: float
+    poll_after_ms: int
+    check: ToolCheckConfig
+    log_limits: Mapping[str, int]
+    kind: Literal["agent"]
+
+
+class McpToolAnnotations(TypedDict, total=False):
+    """Hints an MCP server attaches to a tool, with the spec's key names.
+
+    A server can misreport them. An absent hint has the MCP default, which is
+    True for `destructiveHint` and `openWorldHint`: compare against the default.
+    """
+
+    title: str
+    readOnlyHint: bool
+    destructiveHint: bool
+    idempotentHint: bool
+    openWorldHint: bool
 
 
 class ClientTool(TypedDict, total=False):
@@ -115,6 +213,11 @@ ServerToolConfig: TypeAlias = Mapping[str, object]
 class ServerTool(TypedDict):
     _brand: Literal["server-tool"]
     config: Dict[str, Any]
+    #: Tool-set identity. Defaults to `server:{type}`; absent on hand-built tools.
+    id: NotRequired[str]
+
+
+ServerToolBase: TypeAlias = ServerTool
 
 
 Tool: TypeAlias = Union[ClientTool, ServerTool]
@@ -123,6 +226,7 @@ HITLTool: TypeAlias = ClientTool
 HITLToolFunction: TypeAlias = ToolFunction
 ToolWithExecute: TypeAlias = ClientTool
 ToolWithGenerator: TypeAlias = ClientTool
+UnifiedTool: TypeAlias = ClientTool
 
 
 class ToolExecutionResult(TypedDict, total=False):
@@ -133,7 +237,6 @@ class ToolExecutionResult(TypedDict, total=False):
     #: locally-defined tools. See `is_mcp_tool` / `mark_mcp`.
     source: Literal["client", "mcp"]
     result: object
-    preliminary_results: List[object]
     error: BaseException
 
 
@@ -151,6 +254,8 @@ class ToolPreliminaryResultEvent(TypedDict, total=False):
     type: Literal["tool.preliminary_result", "preliminary_result"]
     toolCallId: str
     tool_call_id: str
+    toolName: str
+    tool_name: str
     result: object
     timestamp: int
 
@@ -159,18 +264,48 @@ class ToolResultEvent(TypedDict, total=False):
     type: Literal["tool.result", "tool_result"]
     toolCallId: str
     tool_call_id: str
+    toolName: str
+    tool_name: str
     #: Origin of the tool result: "mcp" for MCP-branded tools, "client"
     #: otherwise. See `is_mcp_tool` / `mark_mcp`.
     source: Literal["client", "mcp"]
     result: object
-    preliminaryResults: List[object]
-    preliminary_results: List[object]
     timestamp: int
 
 
 class ToolCallOutputEvent(TypedDict, total=False):
     type: Literal["tool.call_output", "tool_call_output"]
     output: object
+    timestamp: int
+
+
+class ToolAsyncStartedEvent(TypedDict, total=False):
+    """A background or deferred call escaped its round; the model got a placeholder."""
+
+    type: Literal["tool.async_started"]
+    toolCallId: str
+    tool_call_id: str
+    toolName: str
+    tool_name: str
+    taskId: str
+    task_id: str
+    mode: str
+    ack: object
+    timestamp: int
+
+
+class ToolAsyncSettledEvent(TypedDict, total=False):
+    """An async task settled. `delivery` says how the outcome reached the model."""
+
+    type: Literal["tool.async_settled"]
+    toolCallId: str
+    tool_call_id: str
+    taskId: str
+    task_id: str
+    status: Literal["completed", "failed", "cancelled", "timed_out", "expired"]
+    result: object
+    error: str
+    delivery: Literal["injected", "pending_resume", "dropped"]
     timestamp: int
 
 
@@ -189,7 +324,13 @@ class TurnEndEvent(TypedDict, total=False):
 
 
 ToolStreamEvent: TypeAlias = Union[
-    ToolPreliminaryResultEvent, ToolResultEvent, ToolCallOutputEvent, TurnStartEvent, TurnEndEvent
+    ToolPreliminaryResultEvent,
+    ToolResultEvent,
+    ToolCallOutputEvent,
+    ToolAsyncStartedEvent,
+    ToolAsyncSettledEvent,
+    TurnStartEvent,
+    TurnEndEvent,
 ]
 ResponseStreamEvent: TypeAlias = Union[ToolStreamEvent, Mapping[str, object]]
 EnhancedResponseStreamEvent = ResponseStreamEvent
@@ -202,6 +343,50 @@ ServerToolType = str
 ServerToolResultItem: TypeAlias = Mapping[str, object]
 ToolResultItem: TypeAlias = Mapping[str, object]
 Warning: TypeAlias = Mapping[str, object]
+
+
+class DeferOptions(TypedDict, total=False):
+    """Keyword arguments of `ctx["defer"](task_id, ...)`."""
+
+    poll_after_ms: int
+    expires_at: int
+    ack: Union[str, Dict[str, Any]]
+
+
+class ServerToolOptions(TypedDict, total=False):
+    """Options of `server_tool`."""
+
+    id: str
+
+
+class ToolTaskHandle(Protocol):
+    """A running task, as `check["execute"]` sees it in `turn_context["task"]`."""
+
+    @property
+    def task_id(self) -> str: ...
+    @property
+    def tool_name(self) -> str: ...
+    @property
+    def mode(self) -> str: ...
+    def status(self) -> str: ...
+    def status_view(self) -> Dict[str, Any]: ...
+    def tail_logs(self, n: int) -> List[Any]: ...
+    def transcript(self, max_chars: Optional[int] = None) -> str: ...
+    def send(self, message: Any) -> None: ...
+    def cancel(self, reason: Optional[str] = None) -> bool: ...
+
+
+#: The `ctx` dict passed to `run`. See `build_tool_run_context` for its keys.
+ToolRunContext: TypeAlias = Dict[str, Any]
+#: Upstream narrows these by tool name at compile time; Python keeps the wide shapes.
+InferToolName: TypeAlias = str
+BuiltinTaskToolEvent: TypeAlias = ToolResultEvent
+CorrelatedResponseStreamEvent: TypeAlias = ResponseStreamEvent
+CorrelatedToolEventUnion: TypeAlias = Union[ToolPreliminaryResultEvent, ToolResultEvent]
+CorrelatedToolPreliminaryResultEvent: TypeAlias = ToolPreliminaryResultEvent
+CorrelatedToolResultEvent: TypeAlias = ToolResultEvent
+CorrelatedToolStreamEvent: TypeAlias = ToolStreamEvent
+CorrelatedToolStreamPreliminaryUnion: TypeAlias = ToolPreliminaryResultEvent
 
 
 class Hook(Protocol):
@@ -224,6 +409,13 @@ class CallModelInput(TypedDict, total=False):
     context: ContextInput
     shared_context_schema: object
     allow_final_response: Union[bool, str]
+    active_tools: Sequence[str]
+    stream_replay: Literal["full", "active-consumers"]
+    doom_loop: object
+    signal: object
+    tool_timeout_ms: float
+    tool_concurrency: Union[int, Mapping[str, int]]
+    async_tools: Mapping[str, object]
 
 
 CallModelInputWithState = CallModelInput
@@ -307,14 +499,30 @@ def assert_unique_client_tool_names(tools: Optional[Sequence[Mapping[str, Any]]]
         )
 
 
+def is_unified_tool(tool: Mapping[str, Any]) -> bool:
+    """Whether the tool is `run`-based."""
+    return is_client_tool(tool) and callable(get_tool_function(tool).get("run"))
+
+
+def is_long_running_tool(tool: Mapping[str, Any]) -> bool:
+    """Whether the tool can outlive its round (a background or deferred lifecycle)."""
+    return is_unified_tool(tool) and get_tool_function(tool).get("lifecycle", "sync") != "sync"
+
+
+def is_agent_tool(tool: Mapping[str, Any]) -> bool:
+    """Whether the tool was built with `tool.agent()`."""
+    return is_unified_tool(tool) and get_tool_function(tool).get("kind") == "agent"
+
+
 def has_execute_function(tool: Mapping[str, Any]) -> bool:
+    """Whether the tool has a legacy `execute` function. `run` tools have their own dispatch."""
     fn = get_tool_function(tool)
-    return is_client_tool(tool) and callable(fn.get("execute"))
+    return is_client_tool(tool) and not is_unified_tool(tool) and callable(fn.get("execute"))
 
 
 def is_generator_tool(tool: Mapping[str, Any]) -> bool:
     fn = get_tool_function(tool)
-    return is_client_tool(tool) and "event_schema" in fn
+    return is_client_tool(tool) and not is_unified_tool(tool) and "event_schema" in fn
 
 
 def is_regular_execute_tool(tool: Mapping[str, Any]) -> bool:
@@ -328,11 +536,11 @@ def is_hitl_tool(tool: Mapping[str, Any]) -> bool:
 
 def is_manual_tool(tool: Mapping[str, Any]) -> bool:
     fn = get_tool_function(tool)
-    return is_client_tool(tool) and not callable(fn.get("execute")) and not callable(fn.get("on_tool_called"))
+    return is_client_tool(tool) and not any(callable(fn.get(key)) for key in ("execute", "on_tool_called", "run"))
 
 
 def is_auto_resolvable_tool(tool: Mapping[str, Any]) -> bool:
-    return has_execute_function(tool) or is_hitl_tool(tool)
+    return has_execute_function(tool) or is_hitl_tool(tool) or is_unified_tool(tool)
 
 
 def tool_has_approval_configured(tool: Mapping[str, Any]) -> bool:
@@ -356,6 +564,14 @@ def is_tool_result_event(event: Mapping[str, Any]) -> bool:
 
 def is_tool_call_output_event(event: Mapping[str, Any]) -> bool:
     return event.get("type") == "tool.call_output"
+
+
+def is_tool_async_started_event(event: Mapping[str, Any]) -> bool:
+    return event.get("type") == "tool.async_started"
+
+
+def is_tool_async_settled_event(event: Mapping[str, Any]) -> bool:
+    return event.get("type") == "tool.async_settled"
 
 
 def is_turn_start_event(event: Mapping[str, Any]) -> bool:

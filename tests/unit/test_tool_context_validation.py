@@ -82,7 +82,7 @@ def test_failed_write_leaves_store_and_subscribers_untouched() -> None:
     assert notified == []
 
 
-def test_writes_store_the_parsed_model_output() -> None:
+def test_writes_store_the_parsed_value_of_updated_fields_only() -> None:
     store = ToolContextStore({})
     normalized = tool(name="norm", input_schema=dict, context_schema=Normalized, execute=lambda p, c: {})
     ctx = build_tool_execute_context(normalized, {}, store, Normalized)
@@ -90,8 +90,8 @@ def test_writes_store_the_parsed_model_output() -> None:
     ctx["set_context"]({"name": "ALICE", "unknown": 1})
     ctx["set_shared_context"]({"retries": "5"})
 
-    assert store.get_tool_context("norm") == {"name": "alice", "retries": 3}
-    assert store.get_tool_context("shared") == {"name": "anon", "retries": 5}
+    assert store.get_tool_context("norm") == {"name": "alice"}
+    assert store.get_tool_context("shared") == {"retries": 5}
 
 
 def test_writes_merge_with_existing_context_before_validating() -> None:
@@ -117,8 +117,8 @@ async def test_invalid_initial_context_fails_the_tool_call() -> None:
     called: list = []
     gated = tool(name="gated", input_schema=dict, context_schema=Capability, execute=lambda p, c: called.append(1))
 
-    with pytest.raises(ValidationError):
-        await execute_tool(
-            gated, ParsedToolCall("1", "gated", {}), {}, None, ToolContextStore({"gated": {"capability": "admin"}})
-        )
+    result = await execute_tool(
+        gated, ParsedToolCall("1", "gated", {}), {}, None, ToolContextStore({"gated": {"capability": "admin"}})
+    )
+    assert isinstance(result["error"], ValidationError)
     assert called == []

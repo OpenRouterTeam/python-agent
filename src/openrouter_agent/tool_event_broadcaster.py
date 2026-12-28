@@ -1,62 +1,43 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, AsyncIterator, List, Optional
+from typing import Any, Optional
 
-_SENTINEL = object()
+from .reusable_stream import ReplayBuffer, StreamConsumer, StreamReplay
 
 
 class ToolEventBroadcaster:
-    def __init__(self) -> None:
-        self._buffer: List[Any] = []
-        self._complete = False
-        self._error: Optional[BaseException] = None
-        self._condition = asyncio.Condition()
+    """Push-based event fan-out. Mirrors upstream `tool-event-broadcaster.ts`.
+
+    `push` and `complete` are synchronous and must be called on the event loop's
+    thread. See `StreamReplay` for the two replay modes.
+    """
+
+    def __init__(self, stream_replay: StreamReplay = "full") -> None:
+        self._buffer = ReplayBuffer(stream_replay)
 
     def push(self, event: Any) -> None:
-        if self._complete:
-            return
-        self._buffer.append(event)
-        self._wake()
+        """Deliver an event to every consumer. Ignored after `complete()`."""
+        if not self._buffer.finished:
+            self._buffer.append(event)
 
     def complete(self, error: Optional[BaseException] = None) -> None:
-        if self._complete:
+        """End the stream. Consumers read what is buffered, then stop or raise `error`."""
+        if self._buffer.finished:
             return
-        self._complete = True
-        self._error = error
-        self._wake()
-
-    def error(self, error: BaseException) -> None:
-        self.complete(error)
-
-    def _wake(self) -> None:
+        self._buffer.finish(error)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._notify())
+        # Deferred so a consumer created right after complete() still sees the backlog.
+        loop.call_soon(self._buffer.release_after_completion)
 
-    async def _notify(self) -> None:
-        async with self._condition:
-            self._condition.notify_all()
+    def error(self, error: BaseException) -> None:
+        self.complete(error)
 
-    def create_consumer(self) -> AsyncIterator[Any]:
-        async def gen() -> AsyncIterator[Any]:
-            index = 0
-            while True:
-                async with self._condition:
-                    while index >= len(self._buffer) and not self._complete:
-                        await self._condition.wait()
-                    if index < len(self._buffer):
-                        item = self._buffer[index]
-                        index += 1
-                    elif self._error is not None:
-                        raise self._error
-                    else:
-                        break
-                yield item
+    def create_consumer(self) -> StreamConsumer:
+        return StreamConsumer(self._buffer)
 
-        return gen()
-
-    def __aiter__(self) -> AsyncIterator[Any]:
+    def __aiter__(self) -> StreamConsumer:
         return self.create_consumer()

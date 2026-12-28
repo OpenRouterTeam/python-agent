@@ -164,7 +164,7 @@ def _track_async_work(
 ) -> Optional["asyncio.Task[None]"]:
     if output.work is None:
         return None
-    timeout_s = (output.async_timeout_ms or DEFAULT_ASYNC_TIMEOUT_MS) / 1000
+    timeout_s = (DEFAULT_ASYNC_TIMEOUT_MS if output.async_timeout_ms is None else output.async_timeout_ms) / 1000
 
     async def _wait() -> None:
         try:
